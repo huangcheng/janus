@@ -66,11 +66,15 @@ class H(BaseHTTPRequestHandler):
             body = json.loads(raw)
         except Exception:
             body = {"unparseable": True}
+        auth = self.headers.get("authorization") or ""
         with open(REQS, "a") as f:
             # Full body subset: the door RE-ENCODES the request whenever
             # it completes a tool, so the assertions must be able to see
             # a dropped/overwritten model/input/store/stream — a tools-only
-            # record could not (ocr review on this script).
+            # record could not (ocr review on this script). The auth header
+            # is recorded as a SHAPE (scheme + masked), never the secret:
+            # a missing/trimmed Authorization on any hop is exactly the
+            # "No API-key provided" failure class seen live.
             f.write(json.dumps({
                 "path": self.path,
                 "tools": body.get("tools"),
@@ -78,6 +82,8 @@ class H(BaseHTTPRequestHandler):
                 "input": body.get("input"),
                 "store": body.get("store"),
                 "stream": body.get("stream"),
+                "auth": (auth.split(" ")[0] + " *" + str(len(auth)))
+                    if auth else "ABSENT",
             }, sort_keys=True) + "\n")
         wants_stream = body.get("stream") is True
         if self.path.startswith("/resp"):
@@ -246,7 +252,7 @@ B1=$(curl -s -o "$OUT/b1.sse" -w "%{http_code}" -X POST "$BASE/v1/responses" \
 check "B1 qwen bare web_search streams (http)" "200" "$B1"
 assert_delta "B1 exactly one upstream POST" "$N0" 1 "$(mock_count)"
 check "B1 upstream got the completed shape, body intact" \
-  '{"input": "search for qwen code cli", "model": "dual-model", "path": "/resp/responses", "store": false, "stream": true, "tools": [{"type": "web_search", "web_search": {}}]}' \
+  '{"auth": "Bearer *22", "input": "search for qwen code cli", "model": "dual-model", "path": "/resp/responses", "store": false, "stream": true, "tools": [{"type": "web_search", "web_search": {}}]}' \
   "$(mock_tools 1)"
 
 # ---------------------------------------------------------------- B2
@@ -261,7 +267,7 @@ B2=$(curl -s -o "$OUT/b2.json" -w "%{http_code}" -X POST "$BASE/v1/responses" \
 check "B2 non-stream bare pair (http)" "200" "$B2"
 assert_delta "B2 exactly one upstream POST" "$N1" 1 "$(mock_count)"
 check "B2 upstream got both completed, on the responses route" \
-  '{"input": "search", "model": "dual-model", "path": "/resp/responses", "store": false, "stream": false, "tools": [{"type": "web_search", "web_search": {}}, {"type": "web_extractor", "web_extractor": {}}]}' \
+  '{"auth": "Bearer *22", "input": "search", "model": "dual-model", "path": "/resp/responses", "store": false, "stream": false, "tools": [{"type": "web_search", "web_search": {}}, {"type": "web_extractor", "web_extractor": {}}]}' \
   "$(mock_tools 2)"
 
 # ---------------------------------------------------------------- B3
@@ -293,7 +299,7 @@ B4=$(curl -s -o "$OUT/b4.sse" -w "%{http_code}" -X POST "$BASE/v1/responses" \
 check "B4 configured form streams (http)" "200" "$B4"
 assert_delta "B4 exactly one upstream POST" "$N3" 1 "$(mock_count)"
 check "B4 config preserved verbatim, function untouched" \
-  '{"input": "search", "model": "mock-resp", "path": "/resp/responses", "store": false, "stream": true, "tools": [{"type": "web_search", "web_search": {"enable": true, "search_strategy": "standard"}}, {"name": "get_weather", "parameters": {"type": "object"}, "type": "function"}]}' \
+  '{"auth": "Bearer *22", "input": "search", "model": "mock-resp", "path": "/resp/responses", "store": false, "stream": true, "tools": [{"type": "web_search", "web_search": {"enable": true, "search_strategy": "standard"}}, {"name": "get_weather", "parameters": {"type": "object"}, "type": "function"}]}' \
   "$(mock_tools 3)"
 
 # ---------------------------------------------------------------- summary
