@@ -68,7 +68,14 @@
     chat_tool_choice_to_responses/1,
     chat_tool_to_responses/1,
     responses_tool_to_chat/1,
-    responses_tools_to_chat/1
+    responses_tools_to_chat/1,
+    %% OpenAI-style bare built-in tool declarations (web_search and
+    %% siblings) on the responses face: shape-completion at the door and
+    %% the closed type list both live here (2026-11-19 qwen-code fix).
+    responses_built_in_tools/0,
+    has_responses_built_in_tool/1,
+    first_built_in_tool/1,
+    normalize_responses_built_in_tools/1
 ]).
 %% Tool-accumulator caps. Resolved from the `translate` settings key on every
 %% call (persistent_term read, no I/O) so an operator can raise them without a
@@ -1883,6 +1890,114 @@ flatten_response_content(_) ->
 %% {type,function,{name,parameters,description}}. Reshape both ways;
 %% already-correct shapes pass through untouched (upstream find, the
 %% verbatim passthrough got flat tools rejected by chat providers).
+
+%%--------------------------------------------------------------------
+%% OpenAI-style bare built-in tools on the responses face (2026-11-19)
+%%
+%% qwen-code's webSearch side-request (and any OpenAI-SDK client) sends
+%% the OpenAI-legal bare declaration `{type:"web_search"}` — no sibling
+%% config object. Responses-protocol upstreams in the DashScope family
+%% reject that with `tools[0].web_search 不能为空` before any work
+%% happens. The fix is SHAPE COMPLETION at the door, not a dialect
+%% adapter: a built-in tool type whose config object is absent gets an
+%% EMPTY one, which every observed upstream treats as "defaults". The
+%% /v1 surface is OpenAI-shaped, so the OpenAI form must be accepted.
+%%--------------------------------------------------------------------
+
+%% The closed set of Responses BUILT-IN tool types this completion (and
+%% the cross-protocol gate) knows. EVIDENCE-BACKED ONLY: both entries
+%% were verified live against a Responses-family upstream (the bare form
+%% 400s, the empty-object form is accepted as defaults —
+%% 2026-11-19 qwen-code report variants 3-5). A type is added here only
+%% with the same live proof: `file_search` without its required
+%% vector_store_ids would merely move the validation failure, and a
+%% strict flat-dialect upstream (OpenAI's web_search_preview) would
+%% reject a synthetic nested sibling as an unknown property. Unknown
+%% custom types are deliberately NOT completed — inventing a config
+%% object for a type we do not know is the "judge" the gateway refuses
+%% to be. `function` is excluded — a flat function tool is legal
+%% responses shape and must not gain a chat-wrapped `function` key.
+-define(RESPONSES_BUILT_IN_TOOLS, [
+    <<"web_search">>,
+    <<"web_extractor">>
+]).
+
+responses_built_in_tools() ->
+    ?RESPONSES_BUILT_IN_TOOLS.
+
+%% Whether a request Map carries any built-in tool declaration. Total:
+%% absent, non-list tools or non-map entries are "no".
+-spec has_responses_built_in_tool(map()) -> boolean().
+has_responses_built_in_tool(Map) when is_map(Map) ->
+    first_built_in_tool(Map) =/= none;
+has_responses_built_in_tool(_) ->
+    false.
+
+%% The first built-in tool type in the request, for error messages that
+%% name the offending type. `none` when there is nothing to name — the
+%% single scan both the gate predicate and its message consume.
+-spec first_built_in_tool(map()) -> {ok, binary()} | none.
+first_built_in_tool(Map) when is_map(Map) ->
+    case maps:get(<<"tools">>, Map, undefined) of
+        L when is_list(L) ->
+            case [
+                T
+                 || #{<<"type">> := T} <- L,
+                    is_binary(T),
+                    lists:member(T, ?RESPONSES_BUILT_IN_TOOLS)
+            ] of
+                [First | _] -> {ok, First};
+                [] -> none
+            end;
+        _ ->
+            none
+    end;
+first_built_in_tool(_) ->
+    none.
+
+%% Complete bare built-in declarations: `{type:T}` -> `{type:T, T::{}}`.
+%% Returns `{repaired, Map1}` only when something actually changed (the
+%% door re-encodes the body in that case alone — untouched requests stay
+%% byte-identical). Config objects already present are preserved verbatim,
+%% whatever their contents.
+-spec normalize_responses_built_in_tools(map()) -> {ok, map()} | {repaired, map()}.
+normalize_responses_built_in_tools(Map) when is_map(Map) ->
+    case maps:get(<<"tools">>, Map, undefined) of
+        L when is_list(L) ->
+            case complete_built_in_tools(L, [], false) of
+                {true, L1} -> {repaired, Map#{<<"tools">> => L1}};
+                {false, _} -> {ok, Map}
+            end;
+        _ ->
+            {ok, Map}
+    end;
+normalize_responses_built_in_tools(Map) ->
+    {ok, Map}.
+
+complete_built_in_tools([], Acc, Changed) ->
+    {Changed, lists:reverse(Acc)};
+complete_built_in_tools([T | Rest], Acc, Changed) ->
+    case T of
+        #{<<"type">> := Type} = Tool when is_binary(Type) ->
+            %% BARE means map_size 1 — `type` and nothing else. OpenAI's
+            %% own built-ins also arrive FLAT with sibling config
+            %% (`{"type":"web_search_preview","search_context_size":"low"}`,
+            %% `{"type":"file_search","vector_store_ids":[...]}`); keying
+            %% on "nested object absent" would inject a spurious empty
+            %% object into those and corrupt a valid request.
+            case
+                map_size(Tool) =:= 1 andalso
+                    lists:member(Type, ?RESPONSES_BUILT_IN_TOOLS)
+            of
+                true ->
+                    complete_built_in_tools(Rest, [Tool#{Type => #{}} | Acc], true);
+                false ->
+                    complete_built_in_tools(Rest, [T | Acc], Changed)
+            end;
+        _ ->
+            complete_built_in_tools(Rest, [T | Acc], Changed)
+    end.
+
 responses_tools_to_chat(Tools) ->
     reshape(Tools, fun responses_tool_to_chat/1).
 

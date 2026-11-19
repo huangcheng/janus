@@ -87,6 +87,8 @@
     protocol_requires_native_msg/2,
     face_eligibility_opts/1,
     stream_pick_opts/2,
+    built_in_tool_reject/3,
+    built_in_tools_native_enabled/0,
     decisions_pre_pick/2,
     decisions_auto_model/1,
     decisions_presend_failure/1,
@@ -399,14 +401,19 @@ decisions_auto_model(_) ->
 
 proxy_model(ClientProto, ModelName, Body, Map, Req, State, Agent) ->
     put(janus_requested_model, ModelName),
-    %% janus-auto skips cross-protocol tier members ONLY when the
-    %% stream translate path is blocked (tools/vision/n>1, or a
-    %% responses client the responses knob does not cover). Plain
-    %% text/thinking streams translate, including responses clients
-    %% when translate.responses is ON.
+    %% janus-auto skips cross-protocol tier members when the request
+    %% can ONLY be served same-protocol: a blocked stream translate path
+    %% (tools/vision/n>1, or a responses client the responses knob does
+    %% not cover) OR a built-in responses tool (no chat/anthropic
+    %% dialect — without this a non-stream web_search request strands on
+    %% the dispatch gate's 400 while a native member sits later in the
+    %% tier). Plain text/thinking streams still translate, including
+    %% responses clients when translate.responses is ON.
     AutoConstraint = #{
         client_proto => ClientProto,
-        stream => stream_translate_blocked_for(ClientProto, Map),
+        stream =>
+            stream_translate_blocked_for(ClientProto, Map) orelse
+                janus_protocol_translate:has_responses_built_in_tool(Map),
         vision => request_has_image(Map)
     },
     case janus_auto:maybe_route(ModelName, Map, AutoConstraint) of
@@ -772,11 +779,50 @@ tools_repair_enabled() ->
         _ -> false
     end.
 
+%% The cross-protocol built-in-tool reject (settings
+%% translate.built_in_tools_require_native, default OFF per the knob
+%% convention): knob-off keeps the LEGACY behavior — the request rides
+%% the translated hop, so a provider whose chat dialect accepts the
+%% declaration stays reachable (caveat: the door completion is
+%% unconditional, so what rides is the COMPLETED form; a provider that
+%% accepts the bare form but rejects the completed sibling is not
+%% preserved — no such upstream has been observed). The shape completion
+%% and the native-route bias are NOT knobbed: they fix a broken form
+%% and prefer the route that can serve it; only the hard reject is a
+%% behavior change an operator may want off.
+built_in_tools_native_enabled() ->
+    case persistent_term:get({janus, translate_cfg}, undefined) of
+        Cfg when is_map(Cfg) ->
+            maps:get(<<"built_in_tools_require_native">>, Cfg, false) =:= true;
+        _ ->
+            false
+    end.
+
 %% Entry-side dangling tool-call repair (settings translate.repair_tools):
 %% valid histories pass through byte-identical; only an actually
 %% repaired body is re-encoded. Covers native AND translate paths —
 %% the dangling CALL lives in the client's own history.
+%%
+%% BUILT-IN tool shape completion runs FIRST and unconditionally (not
+%% behind the knob): it is dialect shape-completion on the /v1 surface,
+%% not history repair. qwen-code and OpenAI SDKs send the OpenAI-legal
+%% bare `{type:"web_search"}`; Responses-family upstreams reject it
+%% (`tools[0].web_search 不能为空`) before any search happens. The
+%% completed form rides native, translate AND worker-dispatch paths —
+%% all of them start from this Map.
+maybe_repair_tools(openai_responses, Body, Map) ->
+    {Body1, Map1} =
+        case janus_protocol_translate:normalize_responses_built_in_tools(Map) of
+            {ok, Unchanged} ->
+                {Body, Unchanged};
+            {repaired, Normalized} ->
+                {thoas:encode(Normalized), Normalized}
+        end,
+    maybe_repair_history_tools(openai_responses, Body1, Map1);
 maybe_repair_tools(ClientProto, Body, Map) ->
+    maybe_repair_history_tools(ClientProto, Body, Map).
+
+maybe_repair_history_tools(ClientProto, Body, Map) ->
     case tools_repair_enabled() of
         true ->
             case janus_protocol_translate:repair_dangling_tools(ClientProto, Map) of
@@ -797,13 +843,25 @@ maybe_repair_tools(ClientProto, Body, Map) ->
 %% without the bias the LB could strand the request on the dispatch
 %% guard's 400 while native routes exist. It falls back to all routes
 %% when no same-protocol route exists, so translated streams and the
-%% explanatory 400s still work. Exported for eunit: the Decisions face
-%% must always carry require_proto, the other faces must always
-%% exclude openai_decisions, stream or not.
+%% explanatory 400s still work.
+%%
+%% A responses request carrying a BUILT-IN tool (web_search and
+%% siblings) gets the same bias regardless of stream: those tools have
+%% no chat/anthropic dialect, so a translated hop can only fail at the
+%% upstream with a confusing validator message ('function' is a
+%% required property). Streaming or not, prefer the route that can
+%% actually serve it.
+%% Exported for eunit: the Decisions face must always carry
+%% require_proto, the other faces must always exclude openai_decisions,
+%% stream or not.
 -spec stream_pick_opts(atom(), map()) -> map().
 stream_pick_opts(ClientProto, Map) ->
     Base = face_eligibility_opts(ClientProto),
-    case janus_protocol_translate:wants_stream(Map) of
+    Bias =
+        janus_protocol_translate:wants_stream(Map) orelse
+            (ClientProto =:= openai_responses andalso
+                janus_protocol_translate:has_responses_built_in_tool(Map)),
+    case Bias of
         true ->
             Base#{prefer_proto => atom_to_binary(ClientProto, utf8)};
         false ->
@@ -849,8 +907,58 @@ dispatch(ClientProto, ProviderProto, Route, Body, Map, Req, State) ->
                 <<"computer-use tools require an anthropic-protocol provider route">>
             );
         false ->
-            dispatch_after_computer_use(ClientProto, ProviderProto, Route, Body, Map, Req, State)
+            dispatch_after_computer_use_gate(ClientProto, ProviderProto, Route, Body, Map, Req, State)
     end.
+
+%% Responses BUILT-IN tools (web_search and siblings) have no
+%% chat/anthropic dialect: a translated hop can only die at the upstream
+%% with a confusing validator error ('function' is a required property,
+%% 'tools[1].type:type is illegal'). Route selection already PREFERS a
+%% responses-native route; this gate is what the request hits when none
+%% was pickable — a distinct 400 naming the type, instead of the
+%% upstream's own words about a shape the gateway chose to send.
+dispatch_after_computer_use_gate(
+    openai_responses, ProviderProto, Route, Body, Map, Req, State
+) when ProviderProto =/= openai_responses ->
+    case built_in_tool_reject(openai_responses, ProviderProto, Map) of
+        {ok, Type} ->
+            _ = release_route_inflight(Route),
+            Detail = <<
+                "built-in tool '", Type/binary,
+                "' requires a responses-protocol provider route"
+            >>,
+            _ = put(janus_error_detail, Detail),
+            _ = track(400, Route, #{}),
+            reply_err(
+                openai_responses, Req, State, 400,
+                <<"built_in_tool_requires_native">>,
+                Detail
+            );
+        false ->
+            dispatch_after_computer_use(
+                openai_responses, ProviderProto, Route, Body, Map, Req, State
+            )
+    end;
+dispatch_after_computer_use_gate(ClientProto, ProviderProto, Route, Body, Map, Req, State) ->
+    dispatch_after_computer_use(ClientProto, ProviderProto, Route, Body, Map, Req, State).
+
+%% The gate decision in one place (exported for eunit, like
+%% stream_pick_opts/2): knob ON + responses client + cross-protocol hop
+%% + a built-in tool on board. Returns the offending TYPE for the error
+%% message; `false` proceeds on the legacy path.
+-spec built_in_tool_reject(atom(), atom(), map()) -> {ok, binary()} | false.
+built_in_tool_reject(openai_responses, ProviderProto, Map) when
+    ProviderProto =/= openai_responses
+->
+    case
+        built_in_tools_native_enabled() andalso
+            janus_protocol_translate:first_built_in_tool(Map)
+    of
+        {ok, _} = Type -> Type;
+        _ -> false
+    end;
+built_in_tool_reject(_ClientProto, _ProviderProto, _Map) ->
+    false.
 
 dispatch_after_computer_use(ClientProto, ProviderProto, Route, Body, Map, Req, State) ->
     WantStream = janus_protocol_translate:wants_stream(Map),

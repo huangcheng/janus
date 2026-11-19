@@ -36,6 +36,7 @@
     release_route_inflight/1,
     maybe_note_latency/1,
     repick_route/3,
+    built_in_unservable/3,
     reply_err/6,
     reply_err/7,
     reply_json/4,
@@ -477,11 +478,14 @@ pick_probe_route(Name, ClientProto, Map) ->
                     StreamUnservable =
                         janus_protocol_translate:wants_stream(Map) andalso
                             janus_protocol_translate:stream_pair_untranslatable(ClientProto, RP),
-                    case StreamUnservable of
-                        true ->
+                    case {StreamUnservable, built_in_unservable(ClientProto, Map, {ok, RP})} of
+                        {true, _} ->
                             _ = janus_http_proxy:release_route_inflight(Route),
                             {skip, stream_pair_untranslatable};
-                        false ->
+                        {_, true} ->
+                            _ = janus_http_proxy:release_route_inflight(Route),
+                            {skip, built_in_requires_native};
+                        {false, false} ->
                             {ok, Route}
                     end;
                 {error, unknown_protocol} ->
@@ -620,6 +624,7 @@ exhaust_reason(R) ->
 skip_reason(unavailable) -> unavailable;
 skip_reason(stream_incompatible) -> stream_incompatible;
 skip_reason(stream_pair_untranslatable) -> stream_pair_untranslatable;
+skip_reason(built_in_requires_native) -> built_in_requires_native;
 skip_reason(wrong_modality) -> wrong_modality;
 skip_reason(protocol_requires_native) -> protocol_requires_native;
 skip_reason(all_cooling) -> all_cooling;
@@ -717,6 +722,7 @@ key_attempted(Route) ->
 
 %% Re-pick a route for the SAME model, skipping already-attempted keys
 %% and (for translate-blocked streams) protocol-incompatible routes.
+
 repick_route(_ClientProto, _Map, 0) ->
     error;
 repick_route(ClientProto, Map, Tries) ->
@@ -748,9 +754,11 @@ repick_route(ClientProto, Map, Tries) ->
                         _ ->
                             false
                     end,
+            BuiltInUnservable = built_in_unservable(ClientProto, Map, RouteProto),
             ProtoOK =
                 ((not Blocked) orelse (RouteProto =:= {ok, ClientProto})) andalso
-                    (not StreamUnservable),
+                    (not StreamUnservable) andalso
+                    (not BuiltInUnservable),
             case key_attempted(Route) orelse not ProtoOK of
                 true ->
                     _ = janus_http_proxy:release_route_inflight(Route),
@@ -761,6 +769,22 @@ repick_route(ClientProto, Map, Tries) ->
         {error, _} ->
             error
     end.
+
+%% A responses request carrying a BUILT-IN tool has no chat/anthropic
+%% dialect; the dispatch gate rejects that hop
+%% (translate.built_in_tools_require_native). This filter keeps the
+%% failover and tier walks from stranding a recoverable failure INTO
+%% that 400 by picking such a route as the retry. It reads the SAME
+%% knob as the gate: knob-off means legacy reachability, including for
+%% retries — a chat dialect that accepts the declaration must stay
+%% retryable. Exported for eunit (proto_gate precedent).
+built_in_unservable(openai_responses, Map, {ok, RouteProto}) when
+    RouteProto =/= openai_responses
+->
+    janus_http_proxy:built_in_tools_native_enabled() andalso
+        janus_protocol_translate:has_responses_built_in_tool(Map);
+built_in_unservable(_ClientProto, _Map, _RouteProto) ->
+    false.
 
 failover_note(Route, {ok, 401, _H, _B}) ->
     _ = note_auth_failure(Route, 401),

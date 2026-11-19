@@ -256,6 +256,19 @@ Streaming toward a responses-protocol **provider** remains
 `stream_requires_native_protocol` (Phase 3 not built). Standard shapes only — no
 provider-dialect adapters (one grandfathered exception: minimax T2I).
 
+`/v1/responses` built-in tools (`web_search`, `web_extractor` — the two with
+live-verified empty-object acceptance): the OpenAI-style bare declaration
+(`{"type":"web_search"}`) is accepted and completed to
+`{"type":"web_search","web_search":{}}` before dispatch. Flat forms with
+sibling config keys (OpenAI's `web_search_preview` shape), unlisted types and
+`function` tools pass through untouched. Route selection prefers a
+responses-protocol route for requests carrying a built-in tool (stream or
+not), and the auto-router skips tier members that cannot serve one. With
+`translate.built_in_tools_require_native` (default off) a cross-protocol hop
+is refused locally with `built_in_tool_requires_native` naming the tool type;
+knob-off keeps the legacy forward (in completed form) for providers whose
+chat dialect accepts it.
+
 ## Verification
 
 No unit or E2E test suites (deleted 2026-10-18; see AGENTS.md
