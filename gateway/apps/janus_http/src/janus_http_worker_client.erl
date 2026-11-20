@@ -209,6 +209,12 @@ map_worker_error(timeout, _Msg) ->
     {error, {await, timeout}};
 map_worker_error(worker_lost, _Msg) ->
     {error, worker_lost};
+map_worker_error(instream_failed, Msg) ->
+    %% Upstream answered 200 + `response.failed' first event (gate at
+    %% post_stream/4): a provider-side failure the provider-failover
+    %% layer owns — NOT a worker fault, so it must not ride the
+    %% terminal worker_error class.
+    {error, {instream_failed, Msg}};
 map_worker_error(Code, _Msg) when is_atom(Code) ->
     {error, {worker_error, Code}}.
 
@@ -434,7 +440,11 @@ with_parent_span(Fields) ->
 
 finish_prepare({error, _} = Err, _ProviderId, _WantStream) ->
     Err;
-finish_prepare({ok, #{url := Url, method := Method, headers := Headers, body := Body}}, ProviderId, WantStream) ->
+finish_prepare(
+    {ok, #{url := _Url, method := _Method, headers := _Headers, body := _Body} = Prepared},
+    ProviderId,
+    WantStream
+) ->
     Timeout =
         case WantStream of
             true -> janus_worker_wire:stream_timeout_ms();
@@ -443,16 +453,22 @@ finish_prepare({ok, #{url := Url, method := Method, headers := Headers, body := 
     %% The additive `provider_id` key (Task C, spec A.3) lets the
     %% worker attribute its per-provider passive EWMA; normal jobs
     %% NEVER carry `internal` (omitted — probes are pool-issued only).
-    %% Extra keys pass wire validation untouched (spec Part 0.10).
-    Fields0 = #{
-        url => Url,
-        method => Method,
-        headers => Headers,
-        body => Body,
+    %% Extra keys pass wire validation untouched (spec Part 0.10) — and
+    %% the ADAPTER's additive job keys ride along too (ocr high: the
+    %% first_event_failed_gate set by prepare/4 for responses streams
+    %% used to be dropped by this rebuild, silently disabling the
+    %% worker-side gate).
+    %% Prepared already carries url/method/headers/body AND the
+    %% adapter's additive keys (first_event_failed_gate). Overlay the
+    %% computed trio — computed values are authoritative, extras ride.
+    %% (maps:without on the MERGED map — the first attempt — stripped
+    %% url/method/headers/body entirely and crashed wire_trace; ocr
+    %% critical, round 3.)
+    Fields0 = maps:merge(Prepared, #{
         stream => WantStream,
         timeout_ms => Timeout,
         protocol_meta => #{}
-    },
+    }),
     Fields1 = wire_trace(Fields0),
     Fields2 =
         case ProviderId of

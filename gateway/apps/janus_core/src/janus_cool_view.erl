@@ -88,6 +88,15 @@ reason_class({http, 403}) -> <<"deny">>;
 reason_class({http, 400}) -> <<"input_shape">>;
 reason_class({http, N}) when is_integer(N), N >= 500, N =< 599 -> <<"upstream_5xx">>;
 reason_class({http, _}) -> <<"unclassified">>;
+reason_class({instream_failed, _}) ->
+    %% 200 + `response.failed' first event (first-event gate): its own
+    %% class so cooling dashboards do not bucket it as unclassified.
+    <<"instream_failed">>;
+reason_class(instream_failed) ->
+    %% The bare atom arrives from the LOCAL terminal path
+    %% (sanitize_upstream_error collapses {Tag,_} to Tag) — both shapes
+    %% must classify identically (ocr high).
+    <<"instream_failed">>;
 reason_class({Tag, _}) when is_atom(Tag) ->
     case is_transport_tag(Tag) of
         true -> <<"transport">>;
@@ -133,6 +142,10 @@ error_code({http, N}) when is_integer(N) -> integer_to_binary(N);
 error_code({retry_after, _}) -> <<"retry_after">>;
 error_code(undefined) -> ?UNKNOWN;
 error_code(Tag) when is_atom(Tag) -> atom_to_binary(Tag, utf8);
+error_code({instream_failed, _}) ->
+    %% The tag, never the provider sentence (class<->code pairing the
+    %% dashboards key on; ocr low, round 3).
+    <<"instream_failed">>;
 error_code({Tag, Sub}) when is_atom(Tag), is_atom(Sub) ->
     <<(atom_to_binary(Tag, utf8))/binary, "_", (atom_to_binary(Sub, utf8))/binary>>;
 error_code({Tag, N}) when is_atom(Tag), is_integer(N) ->

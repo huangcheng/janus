@@ -62,6 +62,7 @@
     input_shape,
     upstream_5xx,
     transport,
+    instream_failed,
     unclassified,
     worker_lost,
     crash,
@@ -98,6 +99,7 @@ counts_as_failure(C) ->
         balance -> true;
         upstream_5xx -> true;
         transport -> true;
+        instream_failed -> true;
         unclassified -> true;
         worker_lost -> true;
         crash -> true;
@@ -115,6 +117,14 @@ cools(C) ->
         balance -> true;
         upstream_5xx -> true;
         transport -> true;
+        %% Cools KEY-scoped only: the producer notes it with entity
+        %% kind provider_key (failover_note / the terminal clause in
+        %% handle_upstream), and apply_attempt_cool keys the cooldown by
+        %% that entity — a future provider-scoped caller gets the same
+        %% key-granular treatment, never a whole-provider bench over one
+        %% dead key (ocr round 3: false here suppressed ALL cooling and
+        %% left the class invisible in cool rows).
+        instream_failed -> true;
         unclassified -> true;
         deny -> true;
         input_shape -> true;
@@ -127,6 +137,10 @@ normalize_class(C) when is_atom(C) ->
         true -> C;
         false -> unclassified
     end;
+%% NOTE: the binary clause and ?CLASS_ATOMS are TWO hand-maintained
+%% lists (ocr high): adding a class must touch BOTH, plus
+%% janus_cool_view:reason_class/1 — the round-trip test in
+%% janus_instream_failed_gate_tests pins all three for this class.
 normalize_class(C) when is_binary(C) ->
     case C of
         <<"auth">> -> auth;
@@ -136,6 +150,7 @@ normalize_class(C) when is_binary(C) ->
         <<"input_shape">> -> input_shape;
         <<"upstream_5xx">> -> upstream_5xx;
         <<"transport">> -> transport;
+        <<"instream_failed">> -> instream_failed;
         <<"unclassified">> -> unclassified;
         <<"worker_lost">> -> worker_lost;
         <<"crash">> -> crash;

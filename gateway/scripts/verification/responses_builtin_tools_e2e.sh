@@ -84,8 +84,49 @@ class H(BaseHTTPRequestHandler):
                 "stream": body.get("stream"),
                 "auth": (auth.split(" ")[0] + " *" + str(len(auth)))
                     if auth else "ABSENT",
+                # Test fixtures, not secrets (they are printed in this
+                # file's seed): the B5 key-order assertion needs to tell
+                # key A from key B, which the masked shape cannot.
+                "key": auth.split(" ", 1)[1] if " " in auth else "",
             }, sort_keys=True) + "\n")
         wants_stream = body.get("stream") is True
+        if self.path.startswith("/resp_fail"):
+            # First-event-gate fixture (2026-11-20). Deterministic by KEY,
+            # not by call order: a request bearing fail-key-a (or the
+            # dead-model keys) gets the observed DashScope shape — HTTP
+            # 200, `response.failed' as the FIRST SSE event, then the
+            # stream ends; fail-key-b gets a normal stream. This is
+            # exactly the "second key works, first doesn't" case the
+            # gate exists to recover.
+            auth = self.headers.get("authorization") or ""
+            def sse(events):
+                self.send_response(200)
+                self.send_header('content-type', 'text/event-stream')
+                self.end_headers()
+                for ev, body in events:
+                    self.wfile.write(("event: " + ev + "\ndata: "
+                                      + json.dumps(body) + "\n\n").encode())
+                    self.wfile.flush()
+            if "fail-key-b" in auth:
+                sse([("response.created",
+                      {"type": "response.created",
+                       "response": {"id": "r2", "model": "flap"}}),
+                     ("response.output_text.delta",
+                      {"type": "response.output_text.delta", "delta": "ok",
+                       "item_id": "m", "output_index": 0}),
+                     ("response.completed",
+                      {"type": "response.completed",
+                       "response": {"id": "r2", "model": "flap",
+                                    "usage": {"input_tokens": 5,
+                                              "output_tokens": 1}}})])
+                return
+            failed = {"type": "response.failed",
+                      "response": {"id": "r1", "model": "flap",
+                                   "error": {"message": "No API-key provided.",
+                                             "code": "server_error"},
+                                   "status": "failed"}}
+            sse([("response.failed", failed)])
+            return
         if self.path.startswith("/resp"):
             if wants_stream:
                 created = {"type": "response.created",
@@ -171,6 +212,20 @@ cat > "$OUT/seed.json" <<JSON
       "protocol": "openai_chat",
       "keys": ["upstream-secret"],
       "models": ["mock-chat", "dual-model"]
+    },
+    {
+      "name": "flapprov",
+      "base_url": "http://127.0.0.1:$MOCK_PORT/resp_fail",
+      "protocol": "openai_responses",
+      "keys": ["fail-key-a", "fail-key-b"],
+      "models": ["flap-model"]
+    },
+    {
+      "name": "deadprov",
+      "base_url": "http://127.0.0.1:$MOCK_PORT/resp_fail",
+      "protocol": "openai_responses",
+      "keys": ["fail-key-dead", "fail-key-dead2"],
+      "models": ["dead-model"]
     }
   ],
   "settings": {
@@ -252,7 +307,7 @@ B1=$(curl -s -o "$OUT/b1.sse" -w "%{http_code}" -X POST "$BASE/v1/responses" \
 check "B1 qwen bare web_search streams (http)" "200" "$B1"
 assert_delta "B1 exactly one upstream POST" "$N0" 1 "$(mock_count)"
 check "B1 upstream got the completed shape, body intact" \
-  '{"auth": "Bearer *22", "input": "search for qwen code cli", "model": "dual-model", "path": "/resp/responses", "store": false, "stream": true, "tools": [{"type": "web_search", "web_search": {}}]}' \
+  '{"auth": "Bearer *22", "input": "search for qwen code cli", "key": "upstream-secret", "model": "dual-model", "path": "/resp/responses", "store": false, "stream": true, "tools": [{"type": "web_search", "web_search": {}}]}' \
   "$(mock_tools 1)"
 
 # ---------------------------------------------------------------- B2
@@ -267,7 +322,7 @@ B2=$(curl -s -o "$OUT/b2.json" -w "%{http_code}" -X POST "$BASE/v1/responses" \
 check "B2 non-stream bare pair (http)" "200" "$B2"
 assert_delta "B2 exactly one upstream POST" "$N1" 1 "$(mock_count)"
 check "B2 upstream got both completed, on the responses route" \
-  '{"auth": "Bearer *22", "input": "search", "model": "dual-model", "path": "/resp/responses", "store": false, "stream": false, "tools": [{"type": "web_search", "web_search": {}}, {"type": "web_extractor", "web_extractor": {}}]}' \
+  '{"auth": "Bearer *22", "input": "search", "key": "upstream-secret", "model": "dual-model", "path": "/resp/responses", "store": false, "stream": false, "tools": [{"type": "web_search", "web_search": {}}, {"type": "web_extractor", "web_extractor": {}}]}' \
   "$(mock_tools 2)"
 
 # ---------------------------------------------------------------- B3
@@ -299,8 +354,64 @@ B4=$(curl -s -o "$OUT/b4.sse" -w "%{http_code}" -X POST "$BASE/v1/responses" \
 check "B4 configured form streams (http)" "200" "$B4"
 assert_delta "B4 exactly one upstream POST" "$N3" 1 "$(mock_count)"
 check "B4 config preserved verbatim, function untouched" \
-  '{"auth": "Bearer *22", "input": "search", "model": "mock-resp", "path": "/resp/responses", "store": false, "stream": true, "tools": [{"type": "web_search", "web_search": {"enable": true, "search_strategy": "standard"}}, {"name": "get_weather", "parameters": {"type": "object"}, "type": "function"}]}' \
+  '{"auth": "Bearer *22", "input": "search", "key": "upstream-secret", "model": "mock-resp", "path": "/resp/responses", "store": false, "stream": true, "tools": [{"type": "web_search", "web_search": {"enable": true, "search_strategy": "standard"}}, {"name": "get_weather", "parameters": {"type": "object"}, "type": "function"}]}' \
   "$(mock_tools 3)"
+
+# ---------------------------------------------------------------- B5
+# First-event gate: flap-model's key A answers 200 + response.failed as
+# the FIRST event. Without the gate that stream was committed to the
+# client and key B never ran. With it: pre-commit error -> key failover
+# -> key B streams normally. ONE client-visible stream, TWO upstream
+# POSTs (A failed, B good).
+N4=$(mock_count)
+B5=$(curl -s -o "$OUT/b5.sse" -w "%{http_code}" -X POST "$BASE/v1/responses" \
+  -H "$AUTH" -H 'content-type: application/json' \
+  -d '{"model":"flap-model","input":"say ok","stream":true,"store":false}')
+check "B5 gate recovers via key failover (http)" "200" "$B5"
+assert_delta "B5 exactly two upstream POSTs (key A then key B)" "$N4" 2 "$(mock_count)"
+A5=$(mock_tools $((N4 + 1)))
+B5B=$(mock_tools $((N4 + 2)))
+check "B5 first attempt rode the failing key" \
+  '{"auth": "Bearer *17", "input": "say ok", "key": "fail-key-a", "model": "flap-model", "path": "/resp_fail/responses", "store": false, "stream": true, "tools": null}' \
+  "$A5"
+check "B5 retry rode the good key" \
+  '{"auth": "Bearer *17", "input": "say ok", "key": "fail-key-b", "model": "flap-model", "path": "/resp_fail/responses", "store": false, "stream": true, "tools": null}' \
+  "$B5B"
+python3 - "$REQS" "$N4" <<'PYB5'
+import json, sys
+lines = [json.loads(l) for l in open(sys.argv[1])]
+n = int(sys.argv[2])
+pair = lines[n:n+2]
+ok = (len(pair) == 2
+      and pair[0].get("key") == "fail-key-a"
+      and pair[1].get("key") == "fail-key-b")
+print("PASS B5 key order A-then-B" if ok else "FAIL B5 key order A-then-B")
+sys.exit(0 if ok else 1)
+PYB5
+if [ $? -eq 0 ]; then pass=$((pass+1)); else fail=$((fail+1)); fi
+grep -q '"type": "response.completed"' "$OUT/b5.sse" \
+  && ok "B5 client received the good key's completed stream" \
+  || bad "B5 client received the good key's completed stream" "$(head -c 300 "$OUT/b5.sse")"
+
+# ---------------------------------------------------------------- B6
+# Terminal side: dead-model has NO working key. The gate turns each
+# 200+failed-first-event into a pre-commit retryable failure; attempts
+# exhaust and the client gets an honest 502 (NOT a 200 stream carrying
+# response.failed), with the provider's own sentence on the row.
+N5=$(mock_count)
+B6=$(curl -s -o "$OUT/b6.json" -w "%{http_code}" -X POST "$BASE/v1/responses" \
+  -H "$AUTH" -H 'content-type: application/json' \
+  -d '{"model":"dead-model","input":"say ok","stream":true,"store":false}')
+check "B6 all-keys-dead is an honest 502 (http)" "502" "$B6"
+grep -q "upstream stream failed before first event" "$OUT/b6.json" \
+  && ok "B6 client text names the failure" \
+  || bad "B6 client text names the failure" "$(cat "$OUT/b6.json")"
+B6N=$(( $(mock_count) - N5 ))
+if [ "$B6N" -ge 2 ]; then
+  ok "B6 retried before giving up ($B6N attempts)"
+else
+  bad "B6 retried before giving up" "only $B6N upstream attempt(s)"
+fi
 
 # ---------------------------------------------------------------- summary
 printf '%s\n' "--- $pass passed, $fail failed ---" | tee "$OUT/summary.txt"

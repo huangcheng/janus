@@ -27,6 +27,7 @@
     maybe_next_name_on_pick_error/6,
     note_attempt_outcome/4,
     note_auth_failure/2,
+    note_instream_failure/1,
     note_key_failure/3,
     note_key_success/1,
     note_provider_failure/2,
@@ -514,6 +515,10 @@ advance_tier_name(Next, Route2, ClientProto, Map, Req, State) ->
     erase(janus_failover_keys),
     put(janus_part_c_attempt, 1),
     erase(janus_failover_unclassified_retried),
+    %% The instream once-flag is per-NAME like its sibling: a
+    %% brand-new tier member's keys must get their one retry (ocr
+    %% medium, round 4).
+    erase(janus_instream_retried),
     bump_auto_name_failover(),
     %% Re-encode from the client Map so cross-protocol next-name does
     %% not reuse a prior provider-shaped body.
@@ -786,6 +791,16 @@ built_in_unservable(openai_responses, Map, {ok, RouteProto}) when
 built_in_unservable(_ClientProto, _Map, _RouteProto) ->
     false.
 
+failover_note(Route, {error, {instream_failed, _Text}}) ->
+    %% Key-scoped, class-preserving (ocr round 3): the motivating
+    %% failure is one dead key while the siblings are healthy. The
+    %% entity kind provider_key keeps the cooldown KEY-granular, and
+    %% passing instream_failed as the class keeps the cool/rate rows in
+    %% agreement with usage_events (deriving the class from a fake 502
+    %% relabelled them upstream_5xx).
+    _ = note_attempt_outcome(Route, provider_key, instream_failed, instream_failed),
+    _ = janus_http_proxy:release_route_inflight(Route),
+    ok;
 failover_note(Route, {ok, 401, _H, _B}) ->
     _ = note_auth_failure(Route, 401),
     _ = janus_http_proxy:release_route_inflight(Route),
@@ -892,7 +907,8 @@ record_failover_row(Route, Status, {Reason, NativeCode}) ->
 %%% unexpected shape returns {retryable, unclassified, null}.
 
 -type failover_reason() ::
-    auth | rate | balance | deny | input_shape | unclassified | upstream_5xx | transport.
+    auth | rate | balance | deny | input_shape | unclassified | upstream_5xx | transport |
+    instream_failed.
 
 -spec failover_classify(map(), term()) ->
     terminal | {retryable, failover_reason(), binary() | null}.
@@ -911,6 +927,27 @@ record_failover_row(Route, Status, {Reason, NativeCode}) ->
 %% first-attempt worker_* terminal records failover_reason NULL +
 %% error_code NULL. (Unary / pre-forward stream errors return the body
 %% in janus_done and classify with the native code intact after remap.)
+failover_classify(_Route, {error, {instream_failed, _Text}}) ->
+    %% HTTP-200 stream whose FIRST SSE event was `response.failed'
+    %% (first-event gate, post_stream/4). Nothing has been committed to
+    %% the client, so the first occurrence is retryable — precisely the
+    %% case where the OTHER key or another provider may succeed (live
+    %% 2026-11-20: a key without Responses access failed this way while
+    %% a second key worked). ONE attempt only, then terminal: an
+    %% in-stream failure can also be deterministic (unsupported model,
+    %% policy rejection), and walking the full key x tier cascade for
+    %% that would only delay the same error by the failover budget
+    %% (unclassified-4xx precedent).
+    case get(janus_instream_retried) of
+        true ->
+            %% No stash: terminal branches surface the PREVIOUS
+            %% retryable classification (module invariant, ocr low).
+            terminal;
+        _ ->
+            put(janus_instream_retried, true),
+            stash_classification(instream_failed, null),
+            {retryable, instream_failed, null}
+    end;
 failover_classify(_Route, {error, worker_lost}) ->
     terminal;
 %% Internal-hop inflate failure (spec 2026-10-12-wire-compression F2):
@@ -1317,6 +1354,9 @@ maybe_crash_bump_failed() ->
 %%--------------------------------------------------------------------
 %% LB helpers (same contracts as former janus_http_chat)
 %%--------------------------------------------------------------------
+
+note_instream_failure(Route) ->
+    note_attempt_outcome(Route, provider_key, instream_failed, instream_failed).
 
 note_auth_failure(Route, Status) ->
     note_attempt_outcome(Route, provider_key, auth, {auth, Status}).

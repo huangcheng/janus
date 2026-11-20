@@ -89,6 +89,10 @@
     stream_pick_opts/2,
     built_in_tool_reject/3,
     built_in_tools_native_enabled/0,
+    %% Exported for eunit (instream gate, 2026-11-20): terminal rendering
+    %% of the new failure class is contract, not cosmetics.
+    error_http_status/1,
+    is_transient/1,
     decisions_pre_pick/2,
     decisions_auto_model/1,
     decisions_presend_failure/1,
@@ -156,6 +160,11 @@ handle(ClientProto, Agent, Body, Req, State) ->
     erase(janus_part_c_attempt),
     erase(janus_failover_keys),
     erase(janus_failover_unclassified_retried),
+    %% In-stream gate once-flag (2026-11-20): same keep-alive hygiene —
+    %% a stale `true' from the previous request on this process would
+    %% classify the FIRST in-stream failure of the next request
+    %% terminal and silently disable the retry (ocr high).
+    erase(janus_instream_retried),
     %% janus-auto same-tier next-name snapshot (design 2026-10-15 D2).
     erase(janus_auto_tier),
     erase(janus_auto_decided),
@@ -2234,6 +2243,12 @@ handle_upstream(
     }),
     reply_err(ClientProto, Req, State, 502, <<"worker_lost">>, <<"upstream worker lost">>);
 handle_upstream(ClientProto, _ProviderProto, {error, Reason}, Route, _Translate, Req, State) ->
+    %% Terminal instream failure cools the KEY that produced it (ocr
+    %% medium, round 3 — is_transient is false for this class, so
+    %% without this the retried-to dead key stayed hot and every later
+    %% request burned a gate round trip on it). Key-scoped via the
+    %% provider_key entity, never a provider bench.
+    _ = maybe_note_instream_key(Route, Reason),
     Status = error_http_status(Reason),
     note_usage_outcome(error),
     _ = track_proxied(Status, Route, #{}),
@@ -2256,6 +2271,8 @@ handle_upstream(ClientProto, _ProviderProto, {error, Reason}, Route, _Translate,
             {504, _} -> {<<"upstream_timeout">>, <<"upstream first-byte timeout">>};
             {503, _} -> {<<"upstream_error">>, <<"upstream request failed">>};
             {_, {worker_error, _}} -> {<<"worker_upstream_error">>, <<"upstream worker error">>};
+            {_, {instream_failed, _}} ->
+                {<<"upstream_error">>, <<"upstream stream failed before first event">>};
             _ -> {<<"upstream_error">>, upstream_detail_msg()}
         end,
     %% Stash the reason BEFORE reply_err writes the row. This branch is the
@@ -2295,6 +2312,15 @@ stash_upstream_error_detail({ok, Status, _Headers, Body}) when
         <<>> -> ok;
         _ -> put(janus_error_detail, UpMsg)
     end;
+stash_upstream_error_detail({error, {instream_failed, Text}}) when
+    is_binary(Text), Text =/= <<>>
+->
+    %% The first-event gate already extracted and bounded the
+    %% provider's sentence — exactly what this stash exists to carry.
+    %% Without this clause only the TERMINAL attempt kept it; the
+    %% retried attempt's usage row was written with NULL detail (ocr
+    %% medium) — the motivating live case was a retried key.
+    put(janus_error_detail, janus_task_run:scrub(Text));
 stash_upstream_error_detail(_) ->
     ok.
 
@@ -2400,6 +2426,7 @@ wire_msg(Msg) -> unicode:characters_to_binary(io_lib:format("~w", [Msg])).
 
 %% TTFB (gun await of the response headers) is 504; a disabled provider
 %% is 503; everything else that never produced headers is 502.
+error_http_status({instream_failed, _}) -> 502;
 error_http_status(provider_disabled) -> 503;
 error_http_status(worker_lost) -> 502;
 error_http_status({worker_error, timeout}) -> 504;
@@ -2951,6 +2978,16 @@ retry_reason(_Headers, Status) when is_integer(Status) ->
 
 %% PR2 CE violations/decode failures bench + retry like upstream 5xx
 %% (spec 2026-10-12-wire-compression D6 parity).
+maybe_note_instream_key(Route, {instream_failed, _}) ->
+    janus_http_proxy_failover:note_instream_failure(Route);
+maybe_note_instream_key(_Route, _OtherReason) ->
+    ok.
+
+%% NOT transient: the retry path notes the failure KEY-scoped
+%% (failover_note, 429 precedent); the terminal path benches nothing —
+%% is_transient=true would note_provider_failure here and cool the whole
+%% route over one dead key (ocr medium).
+is_transient({instream_failed, _}) -> false;
 is_transient({content_encoding, _}) -> true;
 is_transient({open, _}) -> true;
 is_transient({await_up, _}) -> true;

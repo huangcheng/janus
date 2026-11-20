@@ -49,6 +49,14 @@ drain_detail_text(Status, Reason, Fallback) ->
                 undefined;
             %% timeout is a STALL, not a generic body error — the same
             %% distinction both renderers make, so the row matches the client.
+            %% First-event gate rejection: the Text is the provider's own
+            %% error sentence, already extracted and bounded at the gate —
+            %% exactly what this column exists to carry.
+            %% Empty binary is NOT specific enough — let the fallback
+            %% win so the row keeps the actionable client sentence (ocr
+            %% low: a "message":null event yielded an empty detail).
+            {_, {instream_failed, Text}} when is_binary(Text), Text =/= <<>> ->
+                Text;
             {_, {body, timeout}} ->
                 ?UPSTREAM_STALLED_MSG;
             {_, {body, R}} ->

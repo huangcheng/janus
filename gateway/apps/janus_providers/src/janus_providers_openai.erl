@@ -52,7 +52,15 @@ prepare(responses, Route, ReqMap, Stream) when is_map(Route), is_map(ReqMap) ->
             undefined -> ReqMap#{<<"store">> => false};
             _ -> ReqMap
         end,
-    materialize(Route, ReqMap1, <<"/responses">>, Stream);
+    %% The first-event gate rides the JOB fields (additive key; old
+    %% workers ignore it) so worker-executed responses streams gate
+    %% exactly like local ones — the flag on Opts alone only reached
+    %% the master's local adapter.
+    Job1 = case Stream of
+        true -> #{first_event_failed_gate => true};
+        false -> #{}
+    end,
+    materialize(Route, ReqMap1, <<"/responses">>, Stream, Job1);
 prepare(decisions, Route, ReqMap, _Stream) when is_map(Route), is_map(ReqMap) ->
     case resolve_decisions(Route, ReqMap) of
         {ok, Target, Headers, OutBody} ->
@@ -67,14 +75,20 @@ prepare(decisions, Route, ReqMap, _Stream) when is_map(Route), is_map(ReqMap) ->
     end.
 
 materialize(Route, ReqMap, PathSuffix, Stream) ->
+    materialize(Route, ReqMap, PathSuffix, Stream, #{}).
+
+materialize(Route, ReqMap, PathSuffix, Stream, ExtraJob) when is_map(ExtraJob) ->
     case resolve_upstream(Route, ReqMap, PathSuffix, Stream) of
         {ok, Target, Headers, OutBody} ->
-            {ok, #{
+            %% maps:merge, NOT `++': ++ is LIST concatenation and raises
+            %% badarg on maps (ocr critical — every worker-dispatched
+            %% streaming responses job crashed inside prepare).
+            {ok, maps:merge(#{
                 url => janus_providers_http:target_url(Target),
                 method => post,
                 headers => Headers,
                 body => OutBody
-            }};
+            }, ExtraJob)};
         {error, _} = Err ->
             Err
     end.
@@ -112,12 +126,27 @@ responses(Route, _Body, ReqMap, Opts) when is_map(Route), is_map(ReqMap), is_map
             undefined -> ReqMap#{<<"store">> => false};
             _ -> ReqMap
         end,
-    call(Route, ReqMap1, <<"/responses">>, Opts).
+    %% First-event gate, STREAMING only (2026-11-20): Responses-dialect
+    %% upstreams report "cannot execute" as `response.failed' inside an
+    %% HTTP-200 SSE stream — a committed success to the failover layer,
+    %% so the failed stream was relayed verbatim and the second key
+    %% never got a chance. The gate reads the first SSE event BEFORE
+    %% the stream result is returned; a failed first event becomes a
+    %% pre-commit {error, instream_failed} that the normal key/provider
+    %% failover retries. Non-stream calls answer with a plain status and
+    %% need no gate. Chat/anthropic stay ungated (see post_stream/4).
+    Opts1 =
+        case maps:get(stream, Opts, false) of
+            true -> Opts#{first_event_failed_gate => true};
+            false -> Opts
+        end,
+    call(Route, ReqMap1, <<"/responses">>, Opts1).
 
 call(Route, ReqMap, PathSuffix, Opts) ->
     Stream = maps:get(stream, Opts, false) =:= true,
     case resolve_upstream(Route, ReqMap, PathSuffix, Stream) of
         {ok, Target, Headers, OutBody} ->
+            PostOpts = #{first_event_failed_gate => maps:get(first_event_failed_gate, Opts, false)},
             case Stream of
                 false ->
                     case janus_providers_http:post(Target, Headers, OutBody) of
@@ -127,7 +156,7 @@ call(Route, ReqMap, PathSuffix, Opts) ->
                             Err
                     end;
                 true ->
-                    case janus_providers_http:post_stream(Target, Headers, OutBody) of
+                    case janus_providers_http:post_stream(Target, Headers, OutBody, PostOpts) of
                         {ok, Status, RespHeaders, Drain} ->
                             {ok, stream, Status, RespHeaders, Drain};
                         {error, _} = Err ->

@@ -103,7 +103,18 @@
 
 -define(VSN, 1).
 -define(METHODS, [get, post, put, delete, patch]).
--define(ERROR_CODES, [timeout, connect, tls, upstream_closed, internal]).
+%% instream_failed (2026-11-20): a 200 SSE stream whose FIRST event was
+%% `response.failed` (first-event gate). A provider-side failure the
+%% provider-failover layer owns — NOT a worker fault. Without this code
+%% the wire codec rejects it and the master never learns the class.
+-define(ERROR_CODES, [timeout, connect, tls, upstream_closed, internal, instream_failed]).
+%% Deploy order for the instream_failed member: an OLD master maps the
+%% unknown code to the terminal worker_error family, silently losing
+%% the retry. Full-fleet rolls are safe (the master goes first); a
+%% WORKER-ONLY rollout or a rollback that lands new workers on an old
+%% master ACCEPTS that degradation until the master catches up — there
+%% is no per-code capability in the hello/ack to negotiate it (recorded
+%% rather than silently assumed, ocr round 3).
 -define(NACK_REASONS, [drained, vsn, role, node]).
 
 -spec credit_window_initial() -> pos_integer().

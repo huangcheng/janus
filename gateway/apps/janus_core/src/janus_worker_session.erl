@@ -30,6 +30,9 @@
 %% Exported so a test can assert the outbound `traceparent' names THIS
 %% node's span; reaching it otherwise needs a live upstream.
 -export([upstream_headers/1]).
+%% Exported for eunit (instream gate): the error-class mapping must not
+%% degrade the new code into the terminal worker_error family.
+-export([map_gun_error/1]).
 
 -define(PDICT_CREDITS, janus_worker_credits).
 -define(PDICT_SEQ, janus_worker_seq).
@@ -384,14 +387,22 @@ wait_unary(HttpPid, HttpMon) ->
 %%% Stream — drain in a child so session can kill on cancel/timeout
 %%%===================================================================
 
-run_stream(#{url := Url, headers := Headers, body := Body0} = _Fields) ->
+run_stream(#{url := Url, headers := Headers, body := Body0} = Fields) ->
     put(?PDICT_UPSTREAM_START, erlang:monotonic_time(millisecond)),
     Body = iolist_to_binary(Body0),
+    %% First-event gate (2026-11-20): responses STREAM jobs carry the
+    %% additive `first_event_failed_gate' key (set by
+    %% janus_providers_openai:prepare/4). Old masters / chat jobs have
+    %% no key — ungated, byte-identical behaviour.
+    %% =:= true: the key is wire-borne and additive; anything but the
+    %% boolean literal must degrade to ungated, not raise badarg inside
+    %% the drain child (ocr low).
+    Gate = maps:get(first_event_failed_gate, Fields, false) =:= true,
     case target_from_url(Url) of
         {ok, Target} ->
             Self = self(),
             {DrainPid, DrainMon} = spawn_monitor(fun() ->
-                stream_worker(Self, Target, Headers, Body)
+                stream_worker(Self, Target, Headers, Body, Gate)
             end),
             put(?PDICT_WORKER, DrainPid),
             wait_stream(DrainPid, DrainMon);
@@ -399,10 +410,10 @@ run_stream(#{url := Url, headers := Headers, body := Body0} = _Fields) ->
             throw({gun_error, connect, fmt_bin(Reason)})
     end.
 
-stream_worker(Session, Target, Headers, Body) ->
+stream_worker(Session, Target, Headers, Body, Gate) ->
     %% Exit if the session dies while we wait for continue/stop.
     SessionMon = monitor(process, Session),
-    case janus_providers_http:post_stream(Target, Headers, Body) of
+    case janus_providers_http:post_stream(Target, Headers, Body, #{first_event_failed_gate => Gate}) of
         {ok, Status, _RespHeaders, Drain} when is_function(Drain, 2) ->
             drain_worker_stream(Session, SessionMon, Status, Drain);
         {ok, Status, _RespHeaders, Drain} when is_function(Drain, 1) ->
@@ -909,6 +920,13 @@ append_query(Path, Url) ->
             Path
     end.
 
+map_gun_error({instream_failed, Text}) when is_binary(Text) ->
+    %% Pre-commit in-stream failure (post_stream first-event gate): the
+    %% Text is already extracted and bounded at the gate, so pass the
+    %% class through — the master must see `instream_failed', not a
+    %% generic worker_error (that class is terminal in failover and
+    %% would bury a retryable failure).
+    {instream_failed, Text};
 map_gun_error({open, Reason}) ->
     {connect, fmt_bin({open, Reason})};
 map_gun_error({await_up, Reason}) ->

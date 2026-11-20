@@ -24,11 +24,16 @@
     post/3,
     post/6,
     post_stream/3,
+    post_stream/4,
     get/3,
     %% Shared with janus_http_proxy:collect_drain/1 so both accumulation
     %% paths share one cap (security audit run-2).
     max_body_bytes/0
 ]).
+%% Exported for eunit: the first-SSE-event classifier is pure over bytes,
+%% and its exactness (complete-vs-split events, the two `type' spellings,
+%% CRLF frames) is cheaper to pin without a socket.
+-export([first_sse_event/1, first_event_failed/1, instream_failed_text/1, gate_decide/3]).
 
 -define(UA, <<"opencode/2.0.15">>).
 -type drain_fun() :: fun((fun((binary()) -> ok), keepalive_fun()) -> ok | {error, term()}).
@@ -66,6 +71,20 @@ drain_idle_ms() ->
 %% could drift.
 keepalive_ms() ->
     janus_worker_wire:stream_keepalive_ms().
+
+%% Dedicated first-event budget (see first_event_gate/4). Env-tunable
+%% like its siblings; seconds, not the full ttfb.
+first_event_ms() ->
+    Configured =
+        case application:get_env(janus, first_event_gate_ms) of
+            {ok, Ms} when is_integer(Ms), Ms >= 1000 -> Ms;
+            _ -> 10_000
+        end,
+    %% The first-event window is a stream silence like any other: it
+    %% can never out-wait the operator's inactivity ceiling — hot
+    %% tunable and shrinkable by the live drivers (ocr round 4: a third
+    %% independent knob would silently override it).
+    min(Configured, janus_worker_wire:stream_inactivity_timeout_ms()).
 
 ttfb_ms() ->
     case persistent_term:get({janus, failover_cfg}, undefined) of
@@ -336,7 +355,35 @@ get(#{host := Host, port := Port, path := Path, tls := Tls}, Headers, TimeoutMs)
 -spec post_stream(map(), [{binary(), binary()}], binary()) ->
     {ok, pos_integer(), map(), drain_fun()}
     | {error, term()}.
-post_stream(#{host := Host, port := Port, path := Path, tls := Tls}, Headers, Body) ->
+post_stream(Target, Headers, Body) ->
+    post_stream(Target, Headers, Body, #{}).
+
+%% Opts:
+%%   first_event_failed_gate => boolean()
+%%     Hold the stream OPEN until the first complete SSE event is read.
+%%     If — and only if — that first event is `response.failed', the call
+%%     returns {error, {instream_failed, Text}} BEFORE any byte is
+%%     relayed, so the proxy's failover layer can retry another key or
+%%     provider with nothing committed to the client. Any other first
+%%     event (or an incomplete/capped one) replays the buffered bytes
+%%     through the returned drain and proceeds unchanged.
+%%
+%%     Why an OPT and not always-on: the gate holds the {ok, stream}
+%%     return until first DATA byte, which moves the first-byte wait in
+%%     FRONT of the client commit. For providers that may legally take
+%%     60 s+ to first byte (chat/anthropic SSE) that would silence the
+%%     keepalive stream the client sees today. Only the Responses face
+%%     turns it on — that dialect reports pre-execution failures (dead
+%%     key, throttling) as a `response.failed' FIRST event inside an
+%%     HTTP-200 SSE stream (observed live 2026-11-20: DashScope
+%%     compatible-mode /responses, "No API-key provided."), which without
+%%     the gate is classified as a committed 200 and never retried.
+-spec post_stream(map(), [{binary(), binary()}], binary(), map()) ->
+    {ok, pos_integer(), map(), drain_fun()}
+    | {error, term()}.
+post_stream(
+    #{host := Host, port := Port, path := Path, tls := Tls}, Headers, Body, CallOpts
+) when is_map(CallOpts) ->
     Transport =
         case Tls of
             true -> tls;
@@ -379,6 +426,15 @@ post_stream(#{host := Host, port := Port, path := Path, tls := Tls}, Headers, Bo
                         {response, nofin, Status, RespHeaders} ->
                             case upstream_ce_classify(RespHeaders, ae_requested(Headers1)) of
                                 gzip ->
+                                    %% NOTE: the first-event gate does not
+                                    %% run on gzip streams (the classifier
+                                    %% would need inflated bytes inside the
+                                    %% decoding drain). Accepted limit:
+                                    %% stream compression is env-gated and
+                                    %% off by default, and no upstream that
+                                    %% BOTH gzips SSE and reports failures
+                                    %% as a failed first event has been
+                                    %% observed.
                                     case janus_wire_enc:inflate_stream_open() of
                                         {ok, St0} ->
                                             Drain = fun(ChunkFun, KeepaliveFun) ->
@@ -400,14 +456,31 @@ post_stream(#{host := Host, port := Port, path := Path, tls := Tls}, Headers, Bo
                                             {error, {content_encoding, OpenReason}}
                                     end;
                                 identity ->
-                                    Drain = fun(ChunkFun, KeepaliveFun) ->
-                                        try
-                                            drain_stream(Conn, Stream, ChunkFun, KeepaliveFun)
-                                        after
-                                            gun:close(Conn)
-                                        end
-                                    end,
-                                    {ok, Status, headers_map(RespHeaders), Drain};
+                                    %% 2xx only: the gate exists for the
+                                    %% failure-wearing-a-200 costume. A 4xx/5xx
+                                    %% SSE body belongs to the status-based
+                                    %% classifier, not to this gate.
+                                    %% `=:= true': a non-boolean value must
+                                    %% degrade to ungated, never raise badarg
+                                    %% AFTER the gun connection exists (the
+                                    %% exception would escape post_stream/4 and
+                                    %% leak the socket; ocr round 4).
+                                    GateOn =
+                                        maps:get(first_event_failed_gate, CallOpts, false) =:= true andalso
+                                            Status >= 200 andalso Status < 300,
+                                    case GateOn of
+                                        true ->
+                                            first_event_gate(Conn, Stream, Status, RespHeaders);
+                                        false ->
+                                            Drain = fun(ChunkFun, KeepaliveFun) ->
+                                                try
+                                                    drain_stream(Conn, Stream, ChunkFun, KeepaliveFun)
+                                                after
+                                                    gun:close(Conn)
+                                                end
+                                            end,
+                                            {ok, Status, headers_map(RespHeaders), Drain}
+                                    end;
                                 {violation, V} ->
                                     gun:close(Conn),
                                     {error, {content_encoding, V}}
@@ -426,6 +499,416 @@ post_stream(#{host := Host, port := Port, path := Path, tls := Tls}, Headers, Bo
         {error, Reason} ->
             {error, {open, Reason}}
     end.
+
+%%-------------------------------------------------------------------
+%% First-event gate (2026-11-20): a Responses-dialect upstream answers
+%% a request it cannot execute with HTTP 200 and `response.failed' as
+%% the FIRST SSE event. That is a failure wearing a success costume —
+%% the proxy's classifier treats any 2xx stream as terminal, so the
+%% failed stream was relayed to the client verbatim and the second key
+%% (or another provider) never got a chance.
+%%
+%% The gate holds the stream open until the first COMPLETE SSE event is
+%% buffered, then decides ONCE:
+%%   * first event IS response.failed -> close, {error, {instream_failed,
+%%     Text}} — pre-commit, retryable by classification.
+%%   * anything else -> a drain that REPLAYS the buffered bytes and
+%%     continues the normal relay loop; the stream is byte-identical to
+%%     an ungated one from the caller's perspective.
+%%
+%% Bounds: the whole buffering phase lives inside the ttfb budget (the
+%% same first-byte ceiling the response head already obeys), and the
+%% buffer is capped at ?FIRST_EVENT_CAP bytes — a pathological upstream
+%% streaming a header-less preamble cannot pin memory here. On timeout
+%% the error shape mirrors the existing head-await timeout so the
+%% transport classification is unchanged.
+%%-------------------------------------------------------------------
+
+-define(FIRST_EVENT_CAP, 16 * 1024).
+-define(INSTREAM_TEXT_CAP, 200).
+
+first_event_gate(Conn, Stream, Status, RespHeaders) ->
+    %% A dedicated, much smaller budget than ttfb: a failing provider
+    %% emits response.failed as the FIRST event, so seconds are plenty —
+    %% while a full ttfb here would hold the client head (and every
+    %% keepalive) hostage on healthy-but-slow /responses streams (ocr
+    %% medium, round 3: the gate must not double the first-byte budget).
+    Deadline = erlang:monotonic_time(millisecond) + first_event_ms(),
+    case gate_await(Conn, Stream, <<>>, <<>>, Deadline) of
+        {decided, {failed, Text}} ->
+            gun:close(Conn),
+            {error, {instream_failed, Text}};
+        {decided, {pass, Buf}} ->
+            %% Live stream, healthy (or unclassifiable-but-live) first
+            %% block: replay and continue the relay. Covers the cap and
+            %% the ttfb-timeout cases too — a slow or huge first event
+            %% is NOT a failure; the relay's own idle/keepalive ceiling
+            %% governs the rest (ocr round 1: erroring here killed
+            %% slow-first-event streams the ungated path served fine).
+            replay(Status, RespHeaders, gate_replay_drain(Conn, Stream, Buf));
+        {decided, {ok_fin, Buf}} ->
+            replay(Status, RespHeaders, fin_replay_drain(Conn, Buf));
+        {timeout, Skipped, Buf} ->
+            %% ttfb budget exhausted without a classifiable block:
+            %% treat as pass — but the bytes already consumed off the
+            %% socket MUST be replayed or the relayed stream loses its
+            %% head (ocr critical, round 3).
+            replay(
+                Status, RespHeaders, gate_replay_drain(Conn, Stream, <<Skipped/binary, Buf/binary>>)
+            );
+        {await_error, Reason} ->
+            gun:close(Conn),
+            {error, {await, Reason}}
+    end.
+
+replay(Status, RespHeaders, Drain) ->
+    {ok, Status, headers_map(RespHeaders), Drain}.
+
+%% Replay a buffer on a stream that already reached fin: one chunk,
+%% then ok — the shape the identity fin drain produces.
+fin_replay_drain(Conn, Buf) ->
+    fun(ChunkFun, _KeepaliveFun) ->
+        try
+            _ = ChunkFun(Buf),
+            ok
+        after
+            gun:close(Conn)
+        end
+    end.
+
+%% Skipped accumulates heartbeat-comment bytes so a passing stream is
+%% replayed BYTE-IDENTICAL (comments are semantically inert but the
+%% passthrough contract is verbatim). Buf holds the not-yet-classified
+%% remainder.
+gate_await(Conn, Stream, Skipped, Buf, Deadline) ->
+    Now = erlang:monotonic_time(millisecond),
+    Wait = max(1, Deadline - Now),
+    case gun:await(Conn, Stream, Wait) of
+        {data, nofin, Data} ->
+            Buf1 = <<Buf/binary, Data/binary>>,
+            CapHit = byte_size(Skipped) + byte_size(Buf1) >= ?FIRST_EVENT_CAP,
+            decide_or_continue(Conn, Stream, Skipped, Buf1, false, CapHit, Deadline);
+        {data, fin, Data} ->
+            %% The ENTIRE body in one fin frame is a plausible shape for
+            %% the single-event response.failed this gate hunts — the
+            %% buffer must be classified, not replayed as success (ocr
+            %% high: this branch used to skip the classifier).
+            Buf1 = <<Buf/binary, Data/binary>>,
+            decide_or_continue(Conn, Stream, Skipped, Buf1, true, true, Deadline);
+        {error, timeout} ->
+            {timeout, Skipped, Buf};
+        {error, Reason} ->
+            %% UNWRAPPED to {await, Reason}: the head-await error surface
+            %% this module already produces elsewhere (ocr low — the
+            %% previous double-wrap invented a new term shape).
+            {await_error, Reason};
+        Other ->
+            {await_error, Other}
+    end.
+
+decide_or_continue(Conn, Stream, Skipped, Buf, IsFin, CapHit, Deadline) ->
+    All = <<Skipped/binary, Buf/binary>>,
+    case gate_decide(Buf, IsFin, CapHit) of
+        {failed, Text} ->
+            {decided, {failed, Text}};
+        {pass, _} ->
+            {decided, {pass, All}};
+        {ok_fin, _} ->
+            {decided, {ok_fin, All}};
+        {skip, Skipped1, Rest} ->
+            %% The cap must bound the SKIP path too: comment-only
+            %% blocks never reach gate_decide's CapHit branch (ocr
+            %% medium, round 3 — a chatty upstream could buffer the
+            %% whole deadline otherwise).
+            Skipped2 = <<Skipped/binary, Skipped1/binary>>,
+            case byte_size(Skipped2) >= ?FIRST_EVENT_CAP of
+                true -> {decided, {pass, <<Skipped2/binary, Rest/binary>>}};
+                false -> gate_await(Conn, Stream, Skipped2, Rest, Deadline)
+            end;
+        await_more ->
+            case CapHit of
+                true -> {decided, {pass, All}};
+                false -> gate_await(Conn, Stream, Skipped, Buf, Deadline)
+            end
+    end.
+
+%% A drain that replays the gate-buffered bytes first, then continues
+%% the identity relay loop. The receive loop is re-entrant — it just
+%% awaits more gun data — so the caller observes one continuous stream.
+gate_replay_drain(Conn, Stream, Buf) ->
+    fun(ChunkFun, KeepaliveFun) ->
+        try
+            _ = ChunkFun(Buf),
+            drain_stream(Conn, Stream, ChunkFun, KeepaliveFun)
+        after
+            gun:close(Conn)
+        end
+    end.
+
+%%-------------------------------------------------------------------
+%% Pure gate core (ocr round 3): the buffer decision extracted so every
+%% branch is eunit-pinnable without a socket.
+%%
+%%   sse_split/1        — first complete block + remainder (LF or CRLF
+%%                        terminators, leading blank lines skipped)
+%%   scan_blocks/1      — skips leading comment/blank blocks: heartbeat
+%%                        comments before the first data event must not
+%%                        settle the gate (ocr medium)
+%%   first_event_failed — LINE-AWARE: `event:' matched only as a line's
+%%                        OWN value, the data `"type"' matched only on a
+%%                        `data:' line — a response.created whose echoed
+%%                        input contains the literal
+%%                        "type":"response.failed" is NOT a failure (ocr
+%%                        medium false-positive)
+%%   gate_decide/3      — the whole decision table
+%%-------------------------------------------------------------------
+
+sse_split(Buf) when is_binary(Buf) ->
+    case
+        [P || P <- [binary:match(Buf, <<"\n\n">>), binary:match(Buf, <<"\r\n\r\n">>)],
+             P =/= nomatch]
+    of
+        [] ->
+            incomplete;
+        Matches ->
+            {Pos, Len} = lists:min(Matches),
+            case Pos of
+                0 ->
+                    %% A leading blank line is not an event; continue
+                    %% after the matched terminator (CRLF-aware length).
+                    sse_split(binary:part(Buf, Len, byte_size(Buf) - Len));
+                _ ->
+                    {
+                        ok,
+                        binary:part(Buf, 0, Pos),
+                        binary:part(Buf, Pos + Len, byte_size(Buf) - Pos - Len)
+                    }
+            end
+    end.
+
+%% The first COMPLETE SSE event block in Buf (eunit surface over
+%% sse_split/1).
+-spec first_sse_event(binary()) -> {ok, binary()} | incomplete.
+first_sse_event(Buf) when is_binary(Buf) ->
+    case sse_split(Buf) of
+        {ok, Block, _Rest} -> {ok, Block};
+        incomplete -> incomplete
+    end.
+
+%% Skip leading blocks that carry no event/data line (heartbeat
+%% comments): {real, Block, Rest} on the first REAL block, {none, Rest}
+%% with Rest positioned after every skipped block.
+scan_blocks(Buf) ->
+    case sse_split(Buf) of
+        {ok, Block, Rest} ->
+            case has_event_or_data(Block) of
+                true -> {real, Block, Rest};
+                false -> scan_blocks(Rest)
+            end;
+        incomplete ->
+            {none, Buf}
+    end.
+
+has_event_or_data(Block) ->
+    lists:any(
+        fun(Line) ->
+            starts_with(Line, <<"event:">>) orelse starts_with(Line, <<"data:">>)
+        end,
+        sse_lines(Block)
+    ).
+
+sse_lines(Block) ->
+    [L || L <- binary:split(Block, [<<"\r\n">>, <<"\n">>], [global]), L =/= <<>>].
+
+starts_with(Line, Prefix) when byte_size(Line) >= byte_size(Prefix) ->
+    binary:part(Line, 0, byte_size(Prefix)) =:= Prefix;
+starts_with(_, _) ->
+    false.
+
+%% Is this SSE event block a response.failed? LINE-AWARE, both
+%% spellings: an `event:' line whose value is the type, or a `data:'
+%% line whose JSON carries the type (with or without a space after the
+%% colon). Anything else — response.created, chat chunks, echoed input
+%% containing the literal — is not a failure.
+-spec first_event_failed(binary()) -> boolean().
+first_event_failed(Ev) when is_binary(Ev) ->
+    lists:any(
+        fun
+            (<<"event:", Rest/binary>>) -> failed_event_value(trim_leading_space(Rest));
+            (<<"data:", Rest/binary>>) -> failed_data_type(Rest);
+            (_) -> false
+        end,
+        sse_lines(Ev)
+    ).
+
+failed_event_value(<<"response.failed">>) -> true;
+%% The dialect's OTHER documented terminal event for the 200-then-fail
+%% case: `event: error` / {"type":"error"} (rate_limit_exceeded,
+%% server_error, post-commit invalid request) — same bug, other half of
+%% the failure surface (ocr low, round 3).
+failed_event_value(<<"error">>) -> true;
+failed_event_value(_) -> false.
+
+failed_data_type(Data0) ->
+    Data = trim_leading_space(Data0),
+    %% JSON-EXACT when the payload parses: the TOP-LEVEL type decides.
+    %% A substring match anywhere in the line false-positived on echoed
+    %% input carrying the literal (pinned by
+    %% echoed_literal_is_not_failed_test).
+    case catch thoas:decode(Data) of
+        {ok, #{<<"type">> := T}} when T =:= <<"response.failed">>; T =:= <<"error">> ->
+            true;
+        {ok, _} ->
+            false;
+        _ ->
+            %% Non-JSON data line: fall back to the anchored literal.
+            nomatch =/= binary:match(Data, <<"\"type\":\"response.failed\"">>)
+                orelse nomatch =/= binary:match(Data, <<"\"type\": \"response.failed\"">>)
+    end.
+
+trim_leading_space(<<$\s, Rest/binary>>) -> trim_leading_space(Rest);
+trim_leading_space(B) -> B.
+
+%% Label for a failed event without a "message": the event-type line's
+%% value, else the JSON code, else the JSON type — single-line by
+%% construction.
+instream_fallback_label(Ev) ->
+    case [V || <<"event:", V/binary>> <- sse_lines(Ev)] of
+        [FirstEvent | _] -> trim_leading_space(FirstEvent);
+        [] ->
+            Fields = [<<"code">>, <<"type">>],
+            case [X || <<"data:", D/binary>> <- sse_lines(Ev), F <- Fields, X <- json_string_field(D, F), X =/= <<>>] of
+                [Label | _] -> Label;
+                [] -> <<"instream failure">>
+            end
+    end.
+
+json_string_field(Data, Field) ->
+    Token = <<"\"", Field/binary, "\":">>,
+    case binary:match(Data, Token) of
+        nomatch -> [];
+        {Pos, _} ->
+            Rest = binary:part(
+                Data, Pos + byte_size(Token), byte_size(Data) - Pos - byte_size(Token)
+            ),
+            {V, _} = take_json_string(skip_ws(Rest)),
+            [V]
+    end.
+
+%% The decision table over the buffered bytes. `CapHit' is whether the
+%% buffer already reached ?FIRST_EVENT_CAP; IsFin whether the stream
+%% terminated. Pure — every branch is pinned by
+%% janus_instream_failed_gate_tests (ocr low).
+-spec gate_decide(binary(), boolean(), boolean()) ->
+    {failed, binary()}
+    | {pass, binary()}
+    | {ok_fin, binary()}
+    | {skip, binary(), binary()}
+    | await_more.
+gate_decide(Buf, IsFin, CapHit) when is_binary(Buf) ->
+    case scan_blocks(Buf) of
+        {real, Block, _Rest} ->
+            case first_event_failed(Block) of
+                true -> {failed, instream_failed_text(Block)};
+                false when IsFin -> {ok_fin, Buf};
+                false -> {pass, Buf}
+            end;
+        {none, Rest} ->
+            case IsFin of
+                true ->
+                    %% An unterminated tail can still BE the failure —
+                    %% the line-aware classifier is safe on a partial
+                    %% buffer (ocr medium).
+                    case first_event_failed(Rest) of
+                        true -> {failed, instream_failed_text(Rest)};
+                        false -> {ok_fin, Buf}
+                    end;
+                false ->
+                    case Rest =:= Buf of
+                        true when CapHit ->
+                            %% Cap reached mid-event: the LINE-AWARE
+                            %% classifier is still safe on partial bytes
+                            %% (JSON-exact when it parses) — try once
+                            %% before giving up (ocr medium, round 3: a
+                            %% >16KB response.failed slipped through).
+                            case first_event_failed(Buf) of
+                                true -> {failed, instream_failed_text(Buf)};
+                                false -> {pass, Buf}
+                            end;
+                        true -> await_more;
+                        false -> {skip, binary:part(Buf, 0, byte_size(Buf) - byte_size(Rest)), Rest}
+                    end
+            end
+    end.
+
+%% The provider's error sentence for error_detail, bounded: fail-LOUD
+%% with the provider's own words, but never a whole event block. A
+%% JSON-string extractor tolerant of escapes is overkill here — the
+%% value is provider-generated text; take up to the next unescaped
+%% quote and clamp.
+instream_failed_text(Ev) ->
+    MToken = <<"\"message\"">>,
+    case binary:match(Ev, MToken) of
+        nomatch ->
+            %% A single-line label, never the raw block: the detail
+            %% lands in a one-line diagnostic column, and SSE
+            %% scaffolding with embedded newlines is what the cap
+            %% exists to prevent (ocr round 4).
+            trunc_bin(instream_fallback_label(Ev), ?INSTREAM_TEXT_CAP);
+        {Pos, _} ->
+            %% The SAME token length for offset and residual arithmetic:
+            %% mixing 9 and 10 dropped the last byte and could go
+            %% negative on a match near the tail (ocr medium).
+            Rest = binary:part(
+                Ev, Pos + byte_size(MToken), byte_size(Ev) - Pos - byte_size(MToken)
+            ),
+            {V, _} = take_json_string(skip_ws(Rest)),
+            trunc_bin(V, ?INSTREAM_TEXT_CAP)
+    end.
+
+skip_ws(<<C, Rest/binary>>) when C =:= $\s; C =:= $\t; C =:= $: ->
+    skip_ws(Rest);
+skip_ws(B) ->
+    B.
+
+take_json_string(<<$", Rest/binary>>) ->
+    take_string_chars(Rest, <<>>);
+take_json_string(_) ->
+    {<<>>, <<>>}.
+
+take_string_chars(<<$", Rest/binary>>, Acc) ->
+    {Acc, Rest};
+take_string_chars(<<$\\, C, Rest/binary>>, Acc) ->
+    take_string_chars(Rest, <<Acc/binary, C>>);
+%% Bytes >= 0x20 pass through UNDECODED: a localized (multi-byte
+%% UTF-8) provider sentence must survive intact — capping at 0x7E
+%% truncated it at the first non-ASCII byte (ocr medium). Escape pairs
+%% keep the escaped char only; the value is diagnostic text, not data.
+take_string_chars(<<C, Rest/binary>>, Acc) when C >= 16#20 ->
+    take_string_chars(Rest, <<Acc/binary, C>>);
+take_string_chars(_, Acc) ->
+    {Acc, <<>>}.
+
+trunc_bin(B, Cap) when byte_size(B) =< Cap ->
+    B;
+trunc_bin(B, Cap) ->
+    %% Never leave a half code point at the cut: the value lands in a
+    %% UTF-8 text column (usage_events.error_detail).
+    trim_partial_utf8(binary:part(B, 0, Cap)).
+
+trim_partial_utf8(B) when byte_size(B) > 0 ->
+    case binary:last(B) of
+        %% Continuation byte: the code point started before the cut.
+        C when C >= 16#80, C < 16#C0 ->
+            trim_partial_utf8(binary:part(B, 0, byte_size(B) - 1));
+        %% A leading byte whose continuation was cut.
+        C when C >= 16#C0 ->
+            binary:part(B, 0, byte_size(B) - 1);
+        _ ->
+            B
+    end;
+trim_partial_utf8(B) ->
+    B.
 
 %% Per-frame wait for a plain (identity) stream: same reasoning as
 %% drain_stream_decoding/5 — silence mid-stream is a stalled upstream,
