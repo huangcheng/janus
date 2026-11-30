@@ -397,7 +397,7 @@ http_get_json(Url, Token, RetryUntil) ->
                     logger:info(#{
                         what => janus_model_sync_retry,
                         class => failure_class(Detail),
-                        host => host_of(Url),
+                        host => janus_geo:host_from_base_url(Url),
                         reason => detail_of(Detail)
                     }),
                     timer:sleep(?RETRY_BACKOFF_MS),
@@ -423,13 +423,13 @@ fetch_model_names(Base, Token, RetryUntil) ->
                 {ok, []} ->
                     logger:warning(#{
                         what => janus_model_sync_dashscope_native_empty,
-                        host => host_of(OpenAIUrl)
+                        host => janus_geo:host_from_base_url(OpenAIUrl)
                     }),
                     http_get_json(OpenAIUrl, Token, RetryUntil);
                 {error, NativeDetail} ->
                     logger:warning(#{
                         what => janus_model_sync_dashscope_native_failed,
-                        host => host_of(OpenAIUrl),
+                        host => janus_geo:host_from_base_url(OpenAIUrl),
                         reason => NativeDetail
                     }),
                     http_get_json(OpenAIUrl, Token, RetryUntil)
@@ -581,7 +581,7 @@ http_get_json_raw(Url, Token, RetryUntil) ->
                     logger:info(#{
                         what => janus_model_sync_retry,
                         class => failure_class(Detail),
-                        host => host_of(Url),
+                        host => janus_geo:host_from_base_url(Url),
                         reason => detail_of(Detail)
                     }),
                     timer:sleep(?RETRY_BACKOFF_MS),
@@ -640,13 +640,7 @@ transport_class(_) -> transport.
 detail_of({_, Detail}) -> Detail;
 detail_of(Detail) -> Detail.
 
-host_of(Url) ->
-    try
-        {_, _Scheme, Host, _Port, _Path, _Query} = http_uri:parse(Url),
-        unicode:characters_to_binary(Host)
-    catch
-        _:_ -> undefined
-    end.
+
 
 decode_model_names(Body) ->
     try
