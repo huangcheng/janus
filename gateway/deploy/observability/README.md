@@ -43,3 +43,11 @@ A panel showing "No data" for an exporter series is meaningful: it means
 nothing has been exported yet. The exporter deliberately omits
 `last_success_age_seconds` and `last_error` until they have a real value,
 rather than reporting a fabricated 0.
+
+The one exception is the 导出开关 stat: it reads
+`janus_otel_export_enabled or on() vector(-1)`, so **-1 = the whole family
+is absent** — a build from a lineage without the exporter modules shows red
+("导出器缺失") instead of an ambiguous "No data", 0 = exporter present but
+switched off, 1 = exporting. A bare `sum(...) or vector(0)` panel cannot
+make that distinction: it renders a healthy-looking 0 while the emitter is
+missing.

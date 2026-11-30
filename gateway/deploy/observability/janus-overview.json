@@ -615,9 +615,10 @@
   {
    "type": "stat",
    "title": "\u5bfc\u51fa\u5f00\u5173",
+   "description": "1 = exporting on; 0 = exporter present but switched off; -1 = the gateway build exposes no janus_otel_export_* family at all (exporter code absent from the release), shown red instead of an ambiguous \"No data\".",
    "targets": [
     {
-     "expr": "janus_otel_export_enabled",
+     "expr": "janus_otel_export_enabled or on() vector(-1)",
      "datasource": {
       "type": "prometheus",
       "uid": "PBFA97CFB590B2093"
@@ -635,7 +636,57 @@
     "graphMode": "none"
    },
    "fieldConfig": {
-    "defaults": {},
+    "defaults": {
+     "mappings": [
+      {
+       "type": "value",
+       "options": {
+        "-1": {
+         "text": "\u5bfc\u51fa\u5668\u7f3a\u5931",
+         "color": "red",
+         "index": 0
+        }
+       }
+      },
+      {
+       "type": "value",
+       "options": {
+        "0": {
+         "text": "\u5df2\u5173\u95ed",
+         "color": "orange",
+         "index": 1
+        }
+       }
+      },
+      {
+       "type": "value",
+       "options": {
+        "1": {
+         "text": "\u5df2\u5f00\u542f",
+         "color": "green",
+         "index": 2
+        }
+       }
+      }
+     ],
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "red",
+        "value": null
+       },
+       {
+        "color": "orange",
+        "value": 0
+       },
+       {
+        "color": "green",
+        "value": 1
+       }
+      ]
+     }
+    },
     "overrides": []
    },
    "gridPos": {
