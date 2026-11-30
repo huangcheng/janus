@@ -13,6 +13,7 @@
 -export([
     resolve_sched/0,
     resolve_sched/2,
+    ack_deadline_ms/0,
     resolve_model_sync_interval/0,
     resolve_model_sync_interval/2,
     resolve_fleet_desired/0,
@@ -50,6 +51,13 @@
 
 -define(PROBE_MAX_DEFAULT, 10).
 -define(MODEL_SYNC_DEFAULT, 21600).
+%% Pre-stream job ack deadline. 5 s was shorter than the ack latency of
+%% a high-RTT worker even at low in-flight, so every miss duplicated the
+%% job locally. 15 s is the default; settings sched.ack_deadline_ms or
+%% JANUS_SCHED_ACK_DEADLINE_MS override it (floor 1 s).
+-define(ACK_DEADLINE_DEFAULT, 15_000).
+-define(ACK_DEADLINE_MIN, 1_000).
+-define(ACK_DEADLINE_MAX, 120_000).
 
 %%%===================================================================
 %%% PT raw accessors (master distribute_settings writers)
@@ -190,7 +198,8 @@ fleet_boot_enabled() ->
 %%%===================================================================
 
 %% @doc Returns `{Values, Sources}` for sched knobs.
-%% Values: `#{health,rtt,geo,probe,probe_max_hourly,unary_fallback}`.
+%% Values:
+%% `#{health,rtt,geo,probe,probe_max_hourly,unary_fallback,ack_deadline_ms}`.
 %% Sources: same keys → `settings | env | default`.
 -spec resolve_sched(undefined | map(), map()) -> {map(), map()}.
 resolve_sched(Raw, Env) when is_map(Env) ->
@@ -200,6 +209,7 @@ resolve_sched(Raw, Env) when is_map(Env) ->
     {P, Ps} = bool_field(Raw, <<"probe">>, Env, <<"JANUS_SCHED_PROBE">>, false),
     {U, Us} = bool_field(Raw, <<"unary_fallback">>, Env, <<"JANUS_SCHED_UNARY_FALLBACK">>, false),
     {M, Ms} = probe_max_field(Raw, Env),
+    {A, As} = ack_deadline_field(Raw, Env),
     {
         #{
             health => H,
@@ -207,7 +217,8 @@ resolve_sched(Raw, Env) when is_map(Env) ->
             geo => G,
             probe => P,
             probe_max_hourly => M,
-            unary_fallback => U
+            unary_fallback => U,
+            ack_deadline_ms => A
         },
         #{
             health => Hs,
@@ -215,7 +226,8 @@ resolve_sched(Raw, Env) when is_map(Env) ->
             geo => Gs,
             probe => Ps,
             probe_max_hourly => Ms,
-            unary_fallback => Us
+            unary_fallback => Us,
+            ack_deadline_ms => As
         }
     }.
 
@@ -347,6 +359,35 @@ probe_max_field(Raw, Env) ->
             end
     end.
 
+ack_deadline_field(Raw, Env) ->
+    case settings_int(Raw, <<"ack_deadline_ms">>) of
+        {ok, N} ->
+            {clamp_ack(N), settings};
+        missing ->
+            case maps:get(<<"JANUS_SCHED_ACK_DEADLINE_MS">>, Env, undefined) of
+                undefined ->
+                    {?ACK_DEADLINE_DEFAULT, default};
+                Val ->
+                    case parse_int(Val) of
+                        {ok, N} -> {clamp_ack(N), env};
+                        error -> {?ACK_DEADLINE_DEFAULT, default}
+                    end
+            end
+    end.
+
+clamp_ack(N) ->
+    max(?ACK_DEADLINE_MIN, min(?ACK_DEADLINE_MAX, N)).
+
+%% Hot reader used by the wire/client timers; the value is already
+%% clamped by ack_deadline_field/2.
+-spec ack_deadline_ms() -> pos_integer().
+ack_deadline_ms() ->
+    {Vals, _Src} = cached_sched(),
+    case maps:get(ack_deadline_ms, Vals, ?ACK_DEADLINE_DEFAULT) of
+        N when is_integer(N), N >= ?ACK_DEADLINE_MIN -> N;
+        _ -> ?ACK_DEADLINE_DEFAULT
+    end.
+
 bool_from_env(Env, EnvKey, Default) ->
     case maps:get(EnvKey, Env, undefined) of
         undefined ->
@@ -410,6 +451,7 @@ env_map() ->
         "JANUS_SCHED_GEO",
         "JANUS_SCHED_PROBE",
         "JANUS_SCHED_PROBE_MAX_HOURLY",
+        "JANUS_SCHED_ACK_DEADLINE_MS",
         "JANUS_SCHED_UNARY_FALLBACK",
         "JANUS_MODEL_SYNC_INTERVAL_SEC",
         "JANUS_FLEET_ENABLED"

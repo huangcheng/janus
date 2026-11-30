@@ -292,6 +292,7 @@ sched_json(Data) when is_map(Data) ->
         probe_enabled => maps:get(probe, Knobs, false),
         unary_fallback_enabled => maps:get(unary_fallback, Knobs, false),
         probe_max_hourly => maps:get(probe_max_hourly, Knobs, 10),
+        ack_deadline_ms => maps:get(ack_deadline_ms, Knobs, janus_sched_knobs:ack_deadline_ms()),
         model_sync_interval_sec => maps:get(model_sync_interval_sec, Knobs, 21600),
         knobs_source => maps:get(knobs_source, Knobs, null),
         mmdb_present => maps:get(mmdb_present, Knobs, false),
@@ -536,6 +537,10 @@ worker_json(R) when is_map(R) ->
         status => to_bin(maps:get(status, R, up)),
         sticky => maps:get(sticky, R, false) =:= true,
         capacity => capacity_json(maps:get(capacity, R, infinity)),
+        %% Admission ceiling (reported capacity minus the control-plane
+        %% headroom). Operators need this to explain a
+        %% capacity_exhausted bump while inflight < capacity.
+        effective_capacity => capacity_json(maps:get(effective_capacity, R, infinity)),
         %% ADDITIVE (worker-capacity-override spec Part 1): the member
         %% map's raw declared value, so the editable cell can show what an
         %% override displaced. This list is an ALLOW-LIST — a field the

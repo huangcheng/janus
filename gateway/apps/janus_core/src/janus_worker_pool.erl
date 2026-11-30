@@ -196,6 +196,11 @@
 -define(EWMA_MIN_SAMPLES, 3).
 -define(DEMOTE_FLOOR_MS, 5000).
 -define(DEMOTE_FACTOR, 3).
+%% Admission headroom (2026-11-22): keep 1/8 of the worker-reported
+%% slots free for the pre-stream ack/control path. jdcloud at 45/48
+%% missed the 5 s ack while its peers had spare capacity; admitting to
+%% the exact capacity starves the dispatcher that sends the ack.
+-define(CAPACITY_HEADROOM_DIV, 8).
 %% Probes (spec Part 0.2/0.8): cadence per (worker, provider) >= 60 s
 %% with +-20 % jitter; cluster-wide cap over a rolling 1 h window.
 -define(PROBE_CADENCE_MS, 60_000).
@@ -462,8 +467,12 @@ rtt_cell_live(Node, ProviderId) ->
 %% (increment FIRST with the ONE pinned form, compare the RETURNED
 %% count to capacity — the atomic counter op IS the admission decision;
 %% never read-check-then-increment), capacity comparison SKIPPED
-%% entirely when capacity =:= infinity and for affinity-pinned picks
-%% (soft cap). Overflow rolls back with the pinned decrement form — the
+%% entirely when capacity =:= infinity; the effective ceiling (reported
+%% capacity minus the control-plane headroom) applies to unpinned picks.
+%% Affinity-pinned picks keep the documented soft cap (never refused):
+%% a pin may exist because only that host/egress can serve the provider,
+%% so master-local fallback is not always a valid substitute. Overflow
+%% rolls back with the pinned decrement form — the
 %% rollback touches NO tracked row (nothing was inserted for the losing
 %% candidate) — and tries the next candidate. FIRST success inserts
 %% the tracked row DIRECTLY into `sched_tracked` (v2.1 B.1: caller-side,
@@ -496,7 +505,8 @@ reserve_loop([Node | Rest], Snapshot, Opts, JobRef, FirstReason) ->
         true ->
             Count = ets:update_counter(?RESERVE, Node, {2, 1}, {Node, 0}),
             Capacity = candidate_capacity(Node, Snapshot),
-            OverCapacity = not Pinned andalso Capacity =/= infinity andalso Count > Capacity,
+            Effective = effective_capacity(Capacity),
+            OverCapacity = not Pinned andalso Capacity =/= infinity andalso Count > Effective,
             case OverCapacity of
                 false ->
                     %% dispatch_worker_total{node, provider} (spec Part
@@ -552,6 +562,17 @@ candidate_capacity(Node, Snapshot) when is_list(Snapshot) ->
         {Node, #{capacity := Capacity}} -> Capacity;
         _ -> infinity
     end.
+
+%% Leave a control-plane slice free instead of admitting to the exact
+%% worker-reported capacity. The reported capacity is a throughput
+%% ceiling, not a guarantee that the dispatcher can run the ack send;
+%% near-full jdcloud (45/48) missed the 5 s pre-stream ack while its
+%% peers had free slots. Reserve 1/8 (at least 1), but never take the
+%% last usable slot from a tiny worker.
+effective_capacity(Capacity) when is_integer(Capacity), Capacity > 1 ->
+    Capacity - min(Capacity - 1, max(1, Capacity div ?CAPACITY_HEADROOM_DIV));
+effective_capacity(Capacity) ->
+    Capacity.
 
 first_reason(undefined, Reason) ->
     Reason;
@@ -629,6 +650,7 @@ knobs() ->
         health => maps:get(health, Vals, false),
         probe => maps:get(probe, Vals, false),
         probe_max_hourly => maps:get(probe_max_hourly, Vals, ?PROBE_MAX_HOURLY_DEFAULT),
+        ack_deadline_ms => maps:get(ack_deadline_ms, Vals, janus_sched_knobs:ack_deadline_ms()),
         probe_force => Force =:= true,
         unary_fallback => maps:get(unary_fallback, Vals, false),
         geo_desired => maps:get(geo, Vals, false)
@@ -1101,7 +1123,8 @@ select_v2(Snapshot, Opts) when is_list(Snapshot), is_map(Opts) ->
                     %% intent): that node only, ignoring health/geo
                     %% tiers; geo_source := none (no undefined emit).
                     %% The reserve loop still increments its counter
-                    %% but never refuses it (soft cap).
+                    %% but never refuses it (soft cap). The unpinned
+                    %% control-plane headroom does not apply here.
                     {[Node], #{
                         geo_source => none,
                         demoted => [],
@@ -2245,6 +2268,7 @@ normalize_hello_meta(_Node, _) ->
         vsn => undefined,
         region => undefined,
         capacity => infinity,
+        effective_capacity => infinity,
         sched_v => 1,
         git_sha => <<"unknown">>,
         egress_ip => undefined,
@@ -3236,7 +3260,7 @@ dispatch_probe(Node, Fields) when is_atom(Node), is_map(Fields) ->
 probe_issue(JobRef, Node, ProviderId, Window, State) ->
     SentAt = now_mono(),
     _TRef = erlang:send_after(
-        janus_worker_wire:ack_deadline_ms(), self(), {probe_ack_timeout, JobRef}
+        janus_sched_knobs:ack_deadline_ms(), self(), {probe_ack_timeout, JobRef}
     ),
     _ =
         try
@@ -3571,6 +3595,7 @@ sched_stats_map(#state{
         health => Health,
         probe => maps:get(probe, Vals, false),
         probe_max_hourly => maps:get(probe_max_hourly, Vals, ?PROBE_MAX_HOURLY_DEFAULT),
+        ack_deadline_ms => maps:get(ack_deadline_ms, Vals, janus_sched_knobs:ack_deadline_ms()),
         probe_force => maps:get(probe_force, pt_read(?PT_KNOBS, #{}), false) =:= true,
         unary_fallback => maps:get(unary_fallback, Vals, false),
         geo_desired => maps:get(geo, Vals, false),
@@ -3656,6 +3681,9 @@ workers_view(#{members := Members} = Pool, Ewma, Counters, HealthOn, Load) ->
                     %% 24" instead of a single unexplained number.
                     %% Equals `capacity` when no override applies.
                     declared_capacity => maps:get(capacity, M, infinity),
+                    effective_capacity => effective_capacity(
+                        maps:get(capacity, M, infinity)
+                    ),
                     region => maps:get(region, M, undefined),
                     sched_v => maps:get(sched_v, M, 1),
                     draining => maps:get(draining, M, false),
@@ -3711,6 +3739,7 @@ workers_view(#{members := Members} = Pool, Ewma, Counters, HealthOn, Load) ->
                     status => sticky,
                     sticky => true,
                     capacity => infinity,
+                    effective_capacity => infinity,
                     region => undefined,
                     sched_v => 1,
                     draining => true,

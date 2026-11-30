@@ -703,7 +703,7 @@ send_job(WorkerNode, JobMsg) ->
     end.
 
 wait_ack(JobRef, WorkerNode) ->
-    Deadline = janus_worker_wire:ack_deadline_ms(),
+    Deadline = janus_sched_knobs:ack_deadline_ms(),
     receive
         {janus_job_ack, JobRef, WorkerSessionPid} when is_pid(WorkerSessionPid) ->
             {ok, WorkerSessionPid};
@@ -913,7 +913,7 @@ note_dispatch_local(Reason) ->
 %%--------------------------------------------------------------------
 
 remote_unary(JobRef, WorkerSessionPid, Mon, WorkerNode, Fields, TtfbStart, LocalFun, Fallback) ->
-    Timeout = maps:get(timeout_ms, Fields) + janus_worker_wire:ack_deadline_ms(),
+    Timeout = maps:get(timeout_ms, Fields) + janus_sched_knobs:ack_deadline_ms(),
     receive
         {janus_done, JobRef, Done} ->
             case is_dead(JobRef) of

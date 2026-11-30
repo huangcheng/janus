@@ -16,7 +16,6 @@
     stream_timeout_ms/0,
     stream_inactivity_timeout_ms/0,
     stream_keepalive_ms/0,
-    ack_deadline_ms/0,
     initial_chunk_seq/0,
     hello/3,
     hello_ack/1,
@@ -444,8 +443,7 @@ positive_env(Name, Default) ->
             end
     end.
 
--spec ack_deadline_ms() -> pos_integer().
-ack_deadline_ms() -> 5_000.
+
 
 -spec initial_chunk_seq() -> 0.
 initial_chunk_seq() -> 0.
