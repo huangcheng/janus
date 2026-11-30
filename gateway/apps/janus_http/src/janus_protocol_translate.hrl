@@ -42,6 +42,10 @@
     %% neither ever reuses the chat tool index nor the anthropic block
     %% index (C5: four separate index/id spaces). `id` holds the CALL id
     %% (upstream call_/tool_ id passes through; jfc_… when synthesized).
+    %% Provider-Responses -> Anthropic face: item_id instead carries the
+    %% PROVIDER output-item id (fc_…) for cross-event correlation while
+    %% `id` stays the tool_use call id (call_id when supplied). One
+    %% direction per state, so the two meanings never coexist.
     item_id = undefined :: undefined | binary(),
     resp_index = undefined :: undefined | non_neg_integer()
 }).
@@ -110,5 +114,21 @@
     %% far, but nothing here depends on that.
     reason_item = undefined :: undefined | map(),
     items = [] :: list(),
-    content_bytes = 0 :: non_neg_integer()
+    content_bytes = 0 :: non_neg_integer(),
+    %% Provider Responses -> client Anthropic face: function calls
+    %% buffered until function_call_arguments.done (the first event
+    %% that reliably carries the tool NAME on the dashscope wire).
+    %% Keyed by the provider output_index (or item_id when absent) —
+    %% a THIRD wire-local key space, used only in this direction and
+    %% never mixed with chat tool indices, anthropic block indices or
+    %% responses output_index values allocated for the ->responses
+    %% face. Emitted calls move to `tools` (closed=true).
+    pending_tools = #{} :: map(),
+    %% Whether the provider streamed ANY delta for text/reasoning. The
+    %% standard Responses grammar also puts the full text on
+    %% output_item.done; if no delta ever arrived, that payload is the
+    %% only content and must not be dropped. Once a delta is seen the
+    %% done payload is a duplicate and is ignored.
+    text_seen = false :: boolean(),
+    reasoning_seen = false :: boolean()
 }).

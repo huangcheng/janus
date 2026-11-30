@@ -241,6 +241,7 @@ Dist (default `25672`) is peer `/32` only — never `0.0.0.0/0`.
 - `POST /v1/chat/completions` — OpenAI Chat
 - `POST /v1/responses` — OpenAI Responses
 - `POST /v1/messages` — Anthropic Messages (`Authorization: Bearer` preferred; `x-api-key` accepted, Bearer wins)
+- `POST /v1/messages/count_tokens` — Anthropic CountTokens (local estimate; no upstream call, no token charge, one RPM slot)
 - `POST /v1/images/generations`, `/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/videos` — modality (knob-gated)
 - `GET /v1/models`
 
@@ -252,8 +253,9 @@ grant or call it.
 Provider `protocol`: `openai_chat` | `openai_responses` | `anthropic_messages`
 (plus modality-native listings). Same-protocol routes passthrough (including
 SSE). Cross-protocol translate is gated by settings knobs (default off).
-Streaming toward a responses-protocol **provider** remains
-`stream_requires_native_protocol` (Phase 3 not built). Standard shapes only — no
+Anthropic clients may stream **from** a responses-protocol provider
+(responses→messages mapper); chat clients still get
+`stream_requires_native_protocol` for that direction. Standard shapes only — no
 provider-dialect adapters (one grandfathered exception: minimax T2I).
 
 `/v1/responses` built-in tools (`web_search`, `web_extractor` — the two with

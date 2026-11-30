@@ -732,9 +732,11 @@ repick_route(_ClientProto, _Map, 0) ->
     error;
 repick_route(ClientProto, Map, Tries) ->
     ModelName = get(janus_req_model),
-    Blocked =
-        janus_protocol_translate:wants_stream(Map) andalso
-            janus_protocol_translate:stream_translate_blocked(ClientProto, Map),
+    %% Knob-overlaid predicate (not the bare conservative one): failover
+    %% must be able to repick an eligible responses route for an
+    %% anthropic tools stream, and the responses-client overlay must
+    %% match dispatch's Phase-2 gate.
+    Blocked = janus_http_proxy:stream_translate_blocked_for(ClientProto, Map),
     %% Spend attempts on candidate routes (ocr review 2026-10-07):
     %% the same same-protocol bias the initial pick applies, else the
     %% round-robin cursor can burn the retry budget on routes the

@@ -38,6 +38,10 @@ database, not in git.
   rows carry the upstream's error message. Shape-class failures
   capture a structural fingerprint (never content) —
   `gateway/docs/design/shape-sentinel.md`.
+- **`POST /v1/messages/count_tokens` is a LOCAL estimate** (no upstream
+  call, no token charge, no usage row; one RPM slot via normal
+  admission) — Anthropic clients call it before Messages; it must stay
+  cheap and side-effect-free otherwise.
 - **Repair agent histories at the door.** Interrupted tool calls get
   a synthesized `[tool call interrupted - no result]`; orphan results
   (ids matching no call) are dropped; every known malformation that

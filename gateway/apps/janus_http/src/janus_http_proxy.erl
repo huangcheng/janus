@@ -736,15 +736,34 @@ stream_translate_blocked_for(ClientProto, Map) ->
 %% translation client on /v1/responses got 404 via janus-auto while
 %% naming qwen-flash directly worked). Images are gatable (Responses→
 %% chat request mapper preserves input_image); n>1 stays blocked.
-%% Knob-off keeps the same-protocol selection. Chat/anthropic clients
-%% keep the bare predicate: for them a same-protocol member is picked
-%% natively anyway.
+%% Anthropic clients have a TOOLS overlay: chat and responses
+%% providers both translate tool calls for the messages face
+%% (translate.tools), so a tools-only request must not make the tier
+%% walk / failover skip a translatable provider. Chat clients stay
+%% conservative: there is no Responses->Chat SSE mapper, so unblocking
+%% a chat tools stream could let the tier walk pick a responses-only
+%% name and strand on the dispatch 400. Vision stays conservative too
+%% (the anthropic->responses pair has no vision mapper). n>1 never
+%% translates. Knob-off keeps same-protocol selection. MUST stay in
+%% sync with dispatch_after_c1_guard/11's knob gate and
+%% translatable_stream_pair/2 — the two decide route vs dispatch.
 stream_blocked_after_knobs(openai_responses, Map) ->
     not (
         responses_stream_translate_enabled()
             andalso janus_protocol_translate:responses_stream_gatable(Map)
      )
         andalso janus_protocol_translate:stream_translate_blocked(openai_responses, Map);
+stream_blocked_after_knobs(anthropic_messages, Map) ->
+    Blocked = janus_protocol_translate:stream_translate_blocked(anthropic_messages, Map),
+    Blocked andalso
+        not (
+            tools_stream_translate_enabled() andalso
+                %% Computer-use is rejected on every non-anthropic
+                %% provider BEFORE the knob gate; keep the tier walk /
+                %% failover biased to a native route for it.
+                not has_computer_use_tool(Map) andalso
+                janus_protocol_translate:stream_translate_tools_only(anthropic_messages, Map)
+        );
 stream_blocked_after_knobs(ClientProto, Map) ->
     janus_protocol_translate:stream_translate_blocked(ClientProto, Map).
 
@@ -847,12 +866,12 @@ maybe_repair_history_tools(ClientProto, Body, Map) ->
 %% Pick opts = face-eligibility policy (§4.5, hard filter — see
 %% face_eligibility_opts/1) + the stream same-protocol bias. The bias
 %% prefers same-protocol routes for EVERY stream (audit R2, C-1): a
-%% plain-text stream is not "blocked" for translation, but a
-%% responses-protocol route can never serve one cross-protocol —
-%% without the bias the LB could strand the request on the dispatch
-%% guard's 400 while native routes exist. It falls back to all routes
-%% when no same-protocol route exists, so translated streams and the
-%% explanatory 400s still work.
+%% plain-text stream is not "blocked" for translation, and responses
+%% providers now serve anthropic clients cross-protocol (chat clients
+%% still cannot). Without the bias the LB could strand a request on
+%% the dispatch guard's 400 while a native route exists. It falls back
+%% to all routes when no same-protocol route exists, so translated
+%% streams and the explanatory 400s still work.
 %%
 %% A responses request carrying a BUILT-IN tool (web_search and
 %% siblings) gets the same bias regardless of stream: those tools have
@@ -977,9 +996,11 @@ dispatch_after_computer_use(ClientProto, ProviderProto, Route, Body, Map, Req, S
     end,
     Native = ClientProto =:= ProviderProto,
     %% C-1 (audit 2026-10-07): streaming toward a Responses-protocol
-    %% PROVIDER has no SSE translator (Phase 3) — guard pre-flight
-    %% instead of failing mid-stream behind a committed 200. Route
-    %% selection uses the same predicate to avoid stranding streams here.
+    %% PROVIDER is still untranslatable for chat clients — guard
+    %% pre-flight instead of failing mid-stream behind a committed
+    %% 200. Anthropic clients now translate (responses_to_anthropic).
+    %% Route selection uses the same predicate to avoid stranding
+    %% streams here.
     case
         WantStream andalso
             janus_protocol_translate:stream_pair_untranslatable(ClientProto, ProviderProto)
@@ -991,7 +1012,7 @@ dispatch_after_computer_use(ClientProto, ProviderProto, Route, Body, Map, Req, S
             reply_err(
                 ClientProto, Req, State, 400,
                 <<"stream_requires_native_protocol">>,
-                <<"streaming toward a responses-protocol provider is not translated (phase 3)">>
+                <<"streaming toward a responses-protocol provider is not translated for this client face">>
             );
         false ->
             dispatch_after_c1_guard(Native, WantStream, ClientProto, ProviderProto, Route, Body, Map, Req, State)
@@ -1023,7 +1044,16 @@ dispatch_after_c1_guard(Native, WantStream, ClientProto, ProviderProto, Route, B
                             _ ->
                                 translatable_stream_pair(ClientProto, ProviderProto) =:= true andalso
                                     ClientProto =/= openai_responses andalso
-                                    tools_stream_translate_enabled()
+                                    tools_stream_translate_enabled() andalso
+                                    %% The responses pair translates
+                                    %% text/tools only — vision/n>1
+                                    %% must stay on a native route
+                                    %% instead of failing inside
+                                    %% translate_request.
+                                    (ProviderProto =/= openai_responses orelse
+                                        janus_protocol_translate:stream_translate_tools_only(
+                                            ClientProto, Map
+                                        ))
                         end,
                     case KnobOn of
                         true ->
@@ -1032,13 +1062,25 @@ dispatch_after_c1_guard(Native, WantStream, ClientProto, ProviderProto, Route, B
                             _ = release_route_inflight(Route),
                             _ = track(400, Route, #{}),
                             Err =
-                                case translatable_stream_pair(ClientProto, ProviderProto) of
-                                    true ->
+                                case {translatable_stream_pair(ClientProto, ProviderProto), ProviderProto} of
+                                    {true, openai_responses} ->
+                                        case tools_stream_translate_enabled() of
+                                            false ->
+                                                {400, <<"translate_unsupported">>,
+                                                    <<"streaming translate supports text and thinking only (tools knob off)">>};
+                                            true ->
+                                                %% Vision/n>1 cannot ride
+                                                %% the responses->messages
+                                                %% mapper.
+                                                {400, <<"stream_requires_native_protocol">>,
+                                                    <<"streaming to a responses-protocol provider supports text and tools only">>}
+                                        end;
+                                    {true, _} ->
                                         %% Tools/vision/n>1 on a chat<->anthropic
                                         %% pair with the knob off: legacy 400.
                                         {400, <<"translate_unsupported">>,
                                             <<"streaming translate supports text and thinking only (tools knob off)">>};
-                                    false ->
+                                    {false, _} ->
                                         {400, <<"stream_requires_native_protocol">>,
                                             <<"streaming requires a same-protocol provider route">>}
                                 end,
@@ -1062,10 +1104,15 @@ dispatch_after_c1_guard(Native, WantStream, ClientProto, ProviderProto, Route, B
 
 translatable_stream_pair(openai_chat, anthropic_messages) -> true;
 translatable_stream_pair(anthropic_messages, openai_chat) -> true;
+%% Provider-Responses -> Anthropic client (2026-11-21). TOOLS ride the
+%% translate.tools knob like the chat-provider pair; vision does NOT
+%% translate on this pair (no request mapper), so image requests stay
+%% same-protocol. Chat clients keep the pre-flight 400.
+translatable_stream_pair(anthropic_messages, openai_responses) -> true;
 translatable_stream_pair(_, _) -> false.
 
 %% Phase-2: the provider protocols the ->responses stream emitters
-%% cover. Responses-provider streaming is Phase 3.
+%% cover (client openai_responses only).
 responses_stream_pair(openai_chat) -> true;
 responses_stream_pair(anthropic_messages) -> true;
 responses_stream_pair(_) -> false.

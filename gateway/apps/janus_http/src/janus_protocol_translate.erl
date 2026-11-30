@@ -21,6 +21,11 @@
 %%% `translate' settings knob key <<"responses">>;
 %%% stream_translate_blocked/2 itself keeps its conservative view (the
 %%% LB bias / janus-auto / repick consumers are unchanged).
+%%%
+%%% Provider-Responses -> Anthropic streaming (2026-11-21): the
+%%% reverse direction rides responses_to_anthropic/2 — lazy Anthropic
+%%% blocks, tool calls buffered until arguments.done, reasoning mapped
+%%% to thinking blocks, usage from the terminal response object.
 %%% @end
 %%%-------------------------------------------------------------------
 -module(janus_protocol_translate).
@@ -37,6 +42,9 @@
     new_sse_st/0,
     new_sse_st/1,
     est_prompt_tokens/2,
+    %% Anthropic Messages CountTokens: full-input estimate (system,
+    %% messages incl. tool/image blocks, tool schemas).
+    count_input_tokens/1,
     %% Exported for eunit (usage-synthesis unit 2026-10-24).
     chat_pending_usage/1,
     anthropic_ensure_start/2,
@@ -44,6 +52,9 @@
     translate_sse/4,
     finalize_sse/3,
     stream_translate_blocked/2,
+    %% Tools are the ONLY translate blocker (no vision/n>1): the
+    %% proxy's translate.tools knob can unblock this stream.
+    stream_translate_tools_only/2,
     %% Phase-2 dispatch gate eligibility (the knob lives in the proxy)
     responses_stream_gatable/1,
     take_upstream_stream_error/0,
@@ -59,9 +70,10 @@
     %% an adjacency phrase — the failing client shape becomes
     %% diagnosable from the log ring alone.
     message_shape/1,
-    %% Audit R2: a stream toward a responses-protocol provider is never
-    %% translatable cross-protocol (no Phase-3 SSE translator) — shared
-    %% by the dispatch guard and route selection.
+    %% Provider-protocol streaming eligibility: chat clients over a
+    %% responses provider stay pre-flight 400; anthropic clients ride
+    %% the responses->messages SSE mapper. Shared by the dispatch
+    %% guard and route selection.
     stream_pair_untranslatable/2,
     %% Tools/tool_choice shape translation (audit Q4).
     responses_tool_choice_to_chat/1,
@@ -200,6 +212,18 @@ content_cap() ->
 -define(IS_ERR(E), (is_tuple(E) andalso tuple_size(E) >= 2 andalso element(1, E) =:= error)).
 
 -define(DEFAULT_MAX_TOKENS, 4096).
+
+%% CountTokens image placeholder (documented Anthropic image ceiling
+%% for a 1568x1568 input) and PDF page estimate. Anthropic bills a PDF
+%% per page; without a PDF parser, assume ~80KiB of decoded payload per
+%% page and the low end of the documented per-page range (150–3000).
+%% Capped at Anthropic's 100-page document limit.
+-define(COUNT_IMAGE_TOKENS, 1600).
+-define(COUNT_DOCUMENT_PAGE_TOKENS, 1500).
+%% Parenthesized: macros expand by token, and `div`/`*` share
+%% precedence — without the parens the divisor becomes 80 then *1024.
+-define(COUNT_DOCUMENT_PAGE_BYTES, (80 * 1024)).
+-define(COUNT_DOCUMENT_MAX_PAGES, 100).
 
 -type proto() :: openai_chat | openai_responses | anthropic_messages | openai_decisions.
 
@@ -344,9 +368,10 @@ reject_unsupported_request(Client, Provider, Map) ->
 
 %% Images translate on chat↔anthropic (Phase 1) and on Responses→
 %% chat/anthropic (request mapper + stream emitters already cover the
-%% text reply path). Streaming TO a responses-protocol PROVIDER stays
-%% Phase 3 (stream_pair_untranslatable). STREAMING dispatch unblock for
-%% the Responses CLIENT is responses_stream_gatable + translate.responses.
+%% text reply path). Provider-Responses STREAMING translates to the
+%% Anthropic client face (responses_to_anthropic); chat clients keep
+%% the pre-flight 400. The Responses CLIENT streaming unblock is
+%% responses_stream_gatable + translate.responses.
 maybe_reject_vision(Client, Provider, Map) ->
     case vision_translatable(Client, Provider) of
         true -> ok;
@@ -2167,6 +2192,11 @@ created_unix(_) ->
 -spec stream_pair_untranslatable(proto(), proto()) -> boolean().
 stream_pair_untranslatable(openai_responses, openai_responses) ->
     false;
+%% Responses-provider streaming now translates to the Anthropic face
+%% (2026-11-21). Chat clients still have no Responses->Chat SSE
+%% mapper, so they keep the pre-flight 400.
+stream_pair_untranslatable(anthropic_messages, openai_responses) ->
+    false;
 stream_pair_untranslatable(_, openai_responses) ->
     true;
 stream_pair_untranslatable(_, _) ->
@@ -2493,6 +2523,111 @@ split_ascii_est(<<C, Rest/binary>>, A, H) when C < 128 -> split_ascii_est(Rest, 
 split_ascii_est(<<_, Rest/binary>>, A, H) -> split_ascii_est(Rest, A, H + 1);
 split_ascii_est(<<>>, A, H) -> {A, H}.
 
+%% Request-side CountTokens estimate for the Anthropic Messages face.
+%% Counts system text, message text/thinking, image and document
+%% placeholders, tool_use inputs, tool_result content and tool schemas.
+%% Images use the documented ~1600-token ceiling for a 1568x1568 image
+%% (conservative; the real count scales with pixel area). Framing
+%% constants approximate Anthropic's per-message/per-tool overhead —
+%% the endpoint is documented as an estimate, and providers' real
+%% tokenizers differ anyway.
+-spec count_input_tokens(map()) -> non_neg_integer().
+count_input_tokens(Map) when is_map(Map) ->
+    System = count_system(maps:get(<<"system">>, Map, undefined)),
+    {MsgTok, MsgCount} = count_messages(maps:get(<<"messages">>, Map, [])),
+    {ToolTok, ToolCount} = count_tools(maps:get(<<"tools">>, Map, undefined)),
+    System + MsgTok + ToolTok + MsgCount * 4 + ToolCount * 8.
+
+count_system(undefined) ->
+    0;
+count_system(null) ->
+    0;
+count_system(B) when is_binary(B) ->
+    est_tokens_bin(B);
+count_system(L) when is_list(L) ->
+    count_blocks(L);
+count_system(_) ->
+    0.
+
+count_messages(Msgs) when is_list(Msgs) ->
+    lists:foldl(
+        fun
+            (#{<<"content">> := C}, {Tok, N}) -> {Tok + count_content(C), N + 1};
+            (_, Acc) -> Acc
+        end,
+        {0, 0},
+        Msgs
+    );
+count_messages(_) ->
+    {0, 0}.
+
+count_content(B) when is_binary(B) ->
+    est_tokens_bin(B);
+count_content(L) when is_list(L) ->
+    count_blocks(L);
+count_content(_) ->
+    0.
+
+count_blocks(L) when is_list(L) ->
+    lists:foldl(fun count_block/2, 0, L);
+count_blocks(_) ->
+    0.
+
+count_block(#{<<"type">> := <<"text">>} = B, Acc) ->
+    Acc + count_text(maps:get(<<"text">>, B, undefined));
+count_block(#{<<"type">> := <<"thinking">>} = B, Acc) ->
+    Acc + count_text(maps:get(<<"thinking">>, B, undefined));
+count_block(#{<<"type">> := <<"image">>}, Acc) ->
+    Acc + ?COUNT_IMAGE_TOKENS;
+count_block(#{<<"type">> := <<"document">>} = B, Acc) ->
+    case maps:get(<<"source">>, B, undefined) of
+        #{<<"type">> := <<"text">>, <<"data">> := D} ->
+            Acc + count_text(D);
+        #{<<"type">> := <<"base64">>, <<"data">> := D} when is_binary(D) ->
+            %% A PDF is billed per page, not as one image; scale with
+            %% the decoded payload (base64 is 4/3 of raw bytes).
+            Bytes = (byte_size(D) * 3) div 4,
+            Pages0 = (Bytes + ?COUNT_DOCUMENT_PAGE_BYTES - 1) div
+                ?COUNT_DOCUMENT_PAGE_BYTES,
+            Pages = max(1, min(?COUNT_DOCUMENT_MAX_PAGES, Pages0)),
+            Acc + Pages * ?COUNT_DOCUMENT_PAGE_TOKENS;
+        _ ->
+            Acc + ?COUNT_IMAGE_TOKENS
+    end;
+%% tool_use / tool_result / document carry the billed payload in
+%% structured fields; the generic JSON fallback keeps unknown future
+%% block types counted instead of silently free.
+count_block(#{<<"type">> := <<"tool_use">>} = B, Acc) ->
+    Acc + count_text(maps:get(<<"name">>, B, <<>>)) +
+        count_json(maps:get(<<"input">>, B, #{}));
+count_block(#{<<"type">> := <<"tool_result">>} = B, Acc) ->
+    Acc + count_content(maps:get(<<"content">>, B, undefined));
+count_block(B, Acc) when is_map(B) ->
+    Acc + count_json(B);
+count_block(_, Acc) ->
+    Acc.
+
+count_text(B) when is_binary(B) ->
+    est_tokens_bin(B);
+count_text(_) ->
+    0.
+
+count_json(V) ->
+    try iolist_to_binary(thoas:encode(V)) of
+        B when is_binary(B) -> est_tokens_bin(B)
+    catch
+        _:_ -> 0
+    end.
+
+count_tools(L) when is_list(L) ->
+    lists:foldl(
+        fun(T, {Tok, N}) -> {Tok + count_json(T), N + 1} end,
+        {0, 0},
+        L
+    );
+count_tools(_) ->
+    {0, 0}.
+
 %% True when a streaming request CANNOT ride the translate path and
 %% must stay on a same-protocol route (client openai_responses, or the
 %% request carries tools / non-text content / n>1). Single source for
@@ -2512,6 +2647,17 @@ n_blocked(Map) ->
         N when is_integer(N), N > 1 -> true;
         _ -> false
     end.
+
+%% True when tools are the only reason the request is translate-blocked.
+%% Vision/n>1 are NOT unblockable by the tools knob (there is no
+%% anthropic->responses vision mapper; n>1 never translates), so the
+%% proxy's tier/failover overlays must keep those blocked.
+-spec stream_translate_tools_only(atom(), map()) -> boolean().
+stream_translate_tools_only(ClientProto, Map) when is_map(Map) ->
+    (ClientProto =:= openai_chat orelse ClientProto =:= anthropic_messages) andalso
+        has_tools(Map) andalso not has_non_text_content(Map) andalso not n_blocked(Map);
+stream_translate_tools_only(_, _) ->
+    false.
 
 %% Phase-2 dispatch gate eligibility: true when an openai_responses
 %% streaming request can ride chat/anthropic →responses stream emitters.
@@ -2815,6 +2961,8 @@ translate_sse(openai_responses, openai_chat, Event, St) ->
     chat_to_responses_stream(Event, St);
 translate_sse(openai_responses, anthropic_messages, Event, St) ->
     anthro_to_responses_stream(Event, St);
+translate_sse(anthropic_messages, openai_responses, Event, St) ->
+    responses_to_anthropic(Event, St);
 translate_sse(_ClientProto, _ProviderProto, _Event, St) ->
     {error, translate_unsupported, St}.
 anthro_to_chat(#{type := <<"ping">>}, St) ->
@@ -3209,9 +3357,17 @@ anthropic_ensure_start(D, St) ->
         end,
     Msg = #{
         <<"type">> => <<"message">>,
-        <<"id">> => bin_or(maps:get(<<"id">>, D, undefined), anthropic_synthetic_id()),
+        %% Empty-event callers (finalize) fall back to ids captured
+        %% from an earlier provider frame — never a fresh synthetic
+        %% id when the response id is already known.
+        <<"id">> =>
+            bin_or(
+                maps:get(<<"id">>, D, undefined),
+                bin_or(St#sse_st.msg_id, anthropic_synthetic_id())
+            ),
         <<"role">> => <<"assistant">>,
-        <<"model">> => bin_or(maps:get(<<"model">>, D, undefined), <<"unknown">>),
+        <<"model">> =>
+            bin_or(maps:get(<<"model">>, D, undefined), bin_or(St#sse_st.model, <<"unknown">>)),
         <<"content">> => [],
         <<"stop_reason">> => null,
         <<"usage">> => Usage#{<<"output_tokens">> => 0}
@@ -4547,6 +4703,574 @@ resp_total(In, Out) when is_integer(In), is_integer(Out) -> In + Out;
 resp_total(_, _) -> null.
 
 %%%-------------------------------------------------------------------
+%%% translate_sse/4 — provider Responses -> client Anthropic (2026-11-21)
+%%%
+%%% Reverse of the Phase-2 ->responses emitters. The upstream grammar
+%%% is the provider's native Responses event stream. Captured live from
+%%% dashscope (2026-11-21) it omits output_item.added/done for message
+%%% and function_call items — text arrives as content_part.added +
+%%% output_text.delta, and a tool call arrives only as
+%%% function_call_arguments.delta/done (the name is carried by .done).
+%%% The mapper therefore opens Anthropic blocks LAZILY on the first
+%%% delta and buffers each tool call until arguments.done, so both the
+%%% dashscope dialect and the standard OpenAI grammar work.
+%%%
+%%% Reasoning deltas pass through as thinking blocks (the chat-provider
+%%% face maps anthropic thinking to reasoning_content and back, same
+%%% convention). Usage lands on the terminal response object, merged by
+%%% merge_tokens/3 and emitted by anthropic_pending_stop/1.
+%%%-------------------------------------------------------------------
+
+responses_to_anthropic(_Event, #sse_st{terminal_sent = true} = St) ->
+    {ok, [], St};
+responses_to_anthropic(#{type := <<"response.created">>, data := D}, St) when is_map(D) ->
+    Resp = responses_response_map(D),
+    St1 = St#sse_st{
+        msg_id = first_defined(
+            bin_or(maps:get(<<"id">>, Resp, undefined), undefined),
+            St#sse_st.msg_id
+        ),
+        model = first_defined(
+            bin_or(maps:get(<<"model">>, Resp, undefined), undefined),
+            St#sse_st.model
+        )
+    },
+    {ok, [], St1};
+responses_to_anthropic(#{type := <<"response.in_progress">>}, St) ->
+    {ok, [], St};
+responses_to_anthropic(#{type := <<"response.output_item.added">>, data := D}, St) when
+    is_map(D)
+->
+    responses_tool_added(D, responses_item_flags(D, St));
+responses_to_anthropic(#{type := <<"response.output_item.done">>, data := D}, St) when
+    is_map(D)
+->
+    responses_tool_done(D, St);
+responses_to_anthropic(#{type := <<"response.content_part.added">>}, St) ->
+    {ok, [], St};
+responses_to_anthropic(#{type := <<"response.content_part.done">>}, St) ->
+    {ok, [], St};
+responses_to_anthropic(#{type := <<"response.output_text.delta">>, data := D}, St) when
+    is_map(D)
+->
+    case maps:get(<<"delta">>, D, undefined) of
+        C when is_binary(C), C =/= <<>> -> responses_emit_text(C, St);
+        _ -> {ok, [], St}
+    end;
+responses_to_anthropic(#{type := <<"response.output_text.done">>}, St) ->
+    {ok, [], St};
+responses_to_anthropic(#{type := <<"response.reasoning_text.delta">>, data := D}, St) when
+    is_map(D)
+->
+    responses_emit_thinking(D, St);
+responses_to_anthropic(#{type := <<"response.reasoning_summary_text.delta">>, data := D}, St) when
+    is_map(D)
+->
+    responses_emit_thinking(D, St);
+responses_to_anthropic(#{type := T}, St) when
+    T =:= <<"response.reasoning_text.done">>;
+    T =:= <<"response.reasoning_summary_text.done">>
+->
+    {ok, [], St};
+responses_to_anthropic(#{type := <<"response.function_call_arguments.delta">>, data := D}, St) when
+    is_map(D)
+->
+    responses_tool_fragment(D, St);
+responses_to_anthropic(#{type := <<"response.function_call_arguments.done">>, data := D}, St) when
+    is_map(D)
+->
+    responses_tool_complete(D, St);
+responses_to_anthropic(#{type := <<"response.completed">>, data := D}, St) when is_map(D) ->
+    responses_anthropic_terminal(D, <<"completed">>, St);
+responses_to_anthropic(#{type := <<"response.incomplete">>, data := D}, St) when is_map(D) ->
+    responses_anthropic_terminal(D, <<"incomplete">>, St);
+responses_to_anthropic(#{type := T}, St) when
+    T =:= <<"response.failed">>; T =:= <<"error">>
+->
+    {error, translate_unsupported, St};
+responses_to_anthropic(#{type := <<"done">>}, St) ->
+    %% No [DONE] on a Responses wire; tolerate a dialect that appends it.
+    responses_anthropic_terminal(#{}, <<"completed">>, St);
+responses_to_anthropic(#{type := <<"chunk">>, data := #{<<"type">> := T} = D}, St) when
+    T =/= <<"chunk">>
+->
+    %% Event-line-less dialect: sse_events/2 labels these "chunk"; the
+    %% inner type carries the real event name. A self-named "chunk"
+    %% falls through to the fail-closed clause (no infinite recursion).
+    responses_to_anthropic(#{type => T, data => D}, St);
+responses_to_anthropic(#{type := <<"chunk">>}, St) ->
+    %% An event-line-less frame with no inner type is uninterpretable;
+    %% fail closed rather than silently dropping content.
+    {error, translate_unsupported, St};
+responses_to_anthropic(#{type := _}, St) ->
+    {ok, [], St}.
+
+responses_emit_text(C, St) ->
+    {Start, St1} = anthropic_ensure_start(#{}, St),
+    {Open, St2} = responses_open_block(text, St1),
+    Delta = anthropic_frame(<<"content_block_delta">>, #{
+        <<"index">> => St2#sse_st.block,
+        <<"delta">> => #{<<"type">> => <<"text_delta">>, <<"text">> => C}
+    }),
+    {ok, Start ++ Open ++ [Delta], St2#sse_st{text_seen = true}}.
+
+responses_emit_thinking(D, St) ->
+    case maps:get(<<"delta">>, D, undefined) of
+        C when is_binary(C), C =/= <<>> ->
+            {Start, St1} = anthropic_ensure_start(#{}, St),
+            {Open, St2} = responses_open_block(thinking, St1),
+            Delta = anthropic_frame(<<"content_block_delta">>, #{
+                <<"index">> => St2#sse_st.block,
+                <<"delta">> => #{<<"type">> => <<"thinking_delta">>, <<"thinking">> => C}
+            }),
+            {ok, Start ++ Open ++ [Delta], St2#sse_st{reasoning_seen = true}};
+        _ ->
+            {ok, [], St}
+    end.
+
+responses_open_block(text, #sse_st{block_kind = text} = St) ->
+    {[], St};
+responses_open_block(thinking, #sse_st{block_kind = thinking} = St) ->
+    {[], St};
+responses_open_block(text, St) ->
+    responses_open_block_new(text, #{<<"type">> => <<"text">>, <<"text">> => <<>>}, St);
+responses_open_block(thinking, St) ->
+    responses_open_block_new(
+        thinking, #{<<"type">> => <<"thinking">>, <<"thinking">> => <<>>}, St
+    ).
+
+responses_open_block_new(Kind, Block, St) ->
+    {Close, St1} = close_open_block(St),
+    Idx = St1#sse_st.next_block,
+    Start = anthropic_frame(<<"content_block_start">>, #{
+        <<"index">> => Idx,
+        <<"content_block">> => Block
+    }),
+    {Close ++ [Start], St1#sse_st{
+        block = Idx, block_kind = Kind, next_block = Idx + 1
+    }}.
+
+%% output_item.added: only function_call carries state; reasoning and
+%% message blocks open lazily on their first delta.
+responses_tool_added(
+    #{<<"item">> := #{<<"type">> := <<"function_call">>} = Item} = D, St
+) ->
+    case responses_tool_key(D, St) of
+        undefined ->
+            %% No output_index/item_id: concurrent calls would collapse
+            %% onto one slot and emit garbled arguments. Fail closed.
+            {error, translate_unsupported, St};
+        Key ->
+            case maps:get(Key, St#sse_st.tools, undefined) of
+                #tool_acc{closed = true} ->
+                    %% Replayed output_item.added for a call that
+                    %% already went out: never re-create a pending
+                    %% accumulator (the terminal guard would abort).
+                    {ok, [], St};
+                _ ->
+                    case responses_tool_room(Key, St) of
+                        true ->
+                            Name = maps:get(<<"name">>, Item, undefined),
+                            ItemId = bin_or(
+                                maps:get(<<"id">>, Item, undefined), undefined
+                            ),
+                            {ok, [],
+                                responses_tool_store(
+                                    Key, responses_call_id(Item), Name, ItemId, St
+                                )};
+                        false ->
+                            {error, tool_args_cap, St}
+                    end
+            end
+    end;
+responses_tool_added(_D, St) ->
+    {ok, [], St}.
+
+%% A new message/reasoning item starts a fresh dedupe window: its
+%% output_item.done payload is only a duplicate if THIS item streamed
+%% deltas. Stream-global flags would drop every item after the first
+%% in a reduced dialect.
+responses_item_flags(
+    #{<<"item">> := #{<<"type">> := <<"message">>}}, St
+) ->
+    St#sse_st{text_seen = false};
+responses_item_flags(
+    #{<<"item">> := #{<<"type">> := <<"reasoning">>}}, St
+) ->
+    St#sse_st{reasoning_seen = false};
+responses_item_flags(_, St) ->
+    St.
+
+%% A provider may send a non-map `response` (or null); every lookup
+%% below expects a map and must degrade, not badmap the fold.
+responses_response_map(D) ->
+    case maps:get(<<"response">>, D, #{}) of
+        R when is_map(R) -> R;
+        _ -> #{}
+    end.
+
+%% output_item.done closes a message/reasoning block; a function_call
+%% item carries the complete call on the standard grammar.
+responses_tool_done(#{<<"item">> := #{<<"type">> := <<"function_call">>} = Item} = D, St) ->
+    case responses_tool_key(D, St) of
+        undefined ->
+            {error, translate_unsupported, St};
+        Key ->
+            responses_tool_emit(
+                Key,
+                maps:get(<<"name">>, Item, undefined),
+                maps:get(<<"arguments">>, Item, undefined),
+                St
+            )
+    end;
+responses_tool_done(#{<<"item">> := #{<<"type">> := <<"message">>} = Item}, St) ->
+    {TextFrames, St1} = responses_done_text(Item, St),
+    {Close, St2} = close_open_block(St1),
+    {ok, TextFrames ++ Close, St2};
+responses_tool_done(#{<<"item">> := #{<<"type">> := <<"reasoning">>} = Item}, St) ->
+    {TextFrames, St1} = responses_done_reasoning(Item, St),
+    {Close, St2} = close_open_block(St1),
+    {ok, TextFrames ++ Close, St2};
+responses_tool_done(_D, St) ->
+    {ok, [], St}.
+
+%% Reduced dialects may send NO output_text.delta and only the full
+%% text on output_item.done; emit it then, but never duplicate a
+%% delta-derived block.
+responses_done_text(_Item, #sse_st{text_seen = true} = St) ->
+    {[], St};
+responses_done_text(Item, St) ->
+    case responses_item_text(Item, <<"output_text">>, <<"content">>) of
+        <<>> ->
+            {[], St};
+        Text ->
+            {ok, Frames, St1} = responses_emit_text(Text, St),
+            {Frames, St1}
+    end.
+
+responses_done_reasoning(_Item, #sse_st{reasoning_seen = true} = St) ->
+    {[], St};
+responses_done_reasoning(Item, St) ->
+    Text =
+        case responses_item_text(Item, <<"summary_text">>, <<"summary">>) of
+            <<>> -> responses_item_text(Item, <<"reasoning_text">>, <<"content">>);
+            Summary -> Summary
+        end,
+    case Text of
+        <<>> ->
+            {[], St};
+        _ ->
+            {ok, Frames, St1} = responses_emit_thinking(#{<<"delta">> => Text}, St),
+            {Frames, St1}
+    end.
+
+responses_item_text(Item, PartType, Field) ->
+    case maps:get(Field, Item, undefined) of
+        Parts when is_list(Parts) ->
+            iolist_to_binary([
+                T
+             || #{<<"type">> := Ty, <<"text">> := T} <- Parts,
+                Ty =:= PartType,
+                is_binary(T)
+            ]);
+        _ ->
+            <<>>
+    end.
+
+responses_tool_fragment(D, St) ->
+    case maps:get(<<"delta">>, D, undefined) of
+        F when is_binary(F), F =/= <<>> ->
+            case responses_tool_key(D, St) of
+                undefined ->
+                    {error, translate_unsupported, St};
+                Key ->
+                    case maps:get(Key, St#sse_st.tools, undefined) of
+                        #tool_acc{closed = true} ->
+                            %% A late/replayed fragment for a call that
+                            %% already went out: drop it rather than
+                            %% resurrect a pending accumulator (which
+                            %% would fail the terminal half-call guard).
+                            {ok, [], St};
+                        _ ->
+                            ItemId = maps:get(<<"item_id">>, D, undefined),
+                            responses_tool_fragment_pending(Key, F, ItemId, St)
+                    end
+            end;
+        _ ->
+            {ok, [], St}
+    end.
+
+responses_tool_fragment_pending(Key, F, ItemId, St) ->
+    case responses_pending(Key, St) of
+        {error, _, _} = Err ->
+            Err;
+        {TA, St1} when is_record(TA, tool_acc) ->
+            TA0 = TA#tool_acc{
+                item_id = first_defined(ItemId, TA#tool_acc.item_id)
+            },
+            case
+                TA0#tool_acc.args_bytes + byte_size(F) > ?TOOL_ARGS_PER_CALL_CAP orelse
+                    St1#sse_st.total_args + byte_size(F) > ?TOOL_ARGS_TOTAL_CAP
+            of
+                true ->
+                    {error, tool_args_cap, St1};
+                false ->
+                    TA1 = TA0#tool_acc{
+                        args = [F | TA0#tool_acc.args],
+                        args_bytes = TA0#tool_acc.args_bytes + byte_size(F)
+                    },
+                    {ok, [], St1#sse_st{
+                        pending_tools = (St1#sse_st.pending_tools)#{Key => TA1},
+                        total_args = St1#sse_st.total_args + byte_size(F)
+                    }}
+            end
+    end.
+
+responses_tool_complete(D, St) ->
+    case responses_tool_key(D, St) of
+        undefined ->
+            {error, translate_unsupported, St};
+        Key ->
+            responses_tool_emit(
+                Key,
+                maps:get(<<"name">>, D, undefined),
+                maps:get(<<"arguments">>, D, undefined),
+                St
+            )
+    end.
+
+%% Emit one Anthropic tool_use block (start + one input_json_delta +
+%% stop). Called from arguments.done and output_item.done; the `tools`
+%% closed flag makes the second call a no-op.
+responses_tool_emit(Key, Name0, Args0, St) ->
+    case maps:get(Key, St#sse_st.tools, undefined) of
+        #tool_acc{closed = true} ->
+            {ok, [], St};
+        _ ->
+            case responses_pending(Key, St) of
+                {error, _, _} = Err -> Err;
+                {TA, St1} -> responses_tool_emit_acc(Key, Name0, Args0, TA, St1)
+            end
+    end.
+
+responses_tool_emit_acc(Key, Name0, Args0, TA, St1) ->
+    Name = first_defined(Name0, TA#tool_acc.name),
+    Args = responses_tool_args(Args0, TA),
+    Added =
+        case is_binary(Args0) andalso Args0 =/= <<>> of
+            true -> max(0, byte_size(Args0) - TA#tool_acc.args_bytes);
+            false -> 0
+        end,
+    Total = St1#sse_st.total_args + Added,
+    %% Cheap size caps BEFORE the JSON decode: a single SSE
+    %% event may carry up to 1MiB of provider arguments.
+    case
+        is_binary(Name) andalso Name =/= <<>> andalso
+            byte_size(Args) =< ?TOOL_ARGS_PER_CALL_CAP andalso
+            Total =< ?TOOL_ARGS_TOTAL_CAP andalso
+            valid_tool_args(Args)
+    of
+        false ->
+            {error, translate_unsupported, St1};
+        true ->
+            {Start, St2} = anthropic_ensure_start(#{}, St1),
+            {Close, St3} = close_open_block(St2),
+            Idx = St3#sse_st.next_block,
+            CallId = bin_or(
+                first_defined(TA#tool_acc.id, undefined), tool_synthetic_id()
+            ),
+            BlockStart = anthropic_frame(<<"content_block_start">>, #{
+                <<"index">> => Idx,
+                <<"content_block">> => #{
+                    <<"type">> => <<"tool_use">>,
+                    <<"id">> => CallId,
+                    <<"name">> => Name,
+                    <<"input">> => #{}
+                }
+            }),
+            Delta = anthropic_frame(<<"content_block_delta">>, #{
+                <<"index">> => Idx,
+                <<"delta">> => #{
+                    <<"type">> => <<"input_json_delta">>,
+                    <<"partial_json">> => Args
+                }
+            }),
+            Stop = anthropic_frame(<<"content_block_stop">>, #{<<"index">> => Idx}),
+            TA1 = TA#tool_acc{
+                id = CallId,
+                name = Name,
+                closed = true,
+                block = Idx,
+                args = [],
+                %% Closed accumulators always reset the pair
+                %% (args = [], args_bytes = 0); Added above
+                %% already counted these bytes.
+                args_bytes = 0
+            },
+            St4 = St3#sse_st{
+                next_block = Idx + 1,
+                total_args = Total,
+                tools = (St3#sse_st.tools)#{Key => TA1},
+                pending_tools = maps:remove(Key, St3#sse_st.pending_tools)
+            },
+            {ok, Start ++ Close ++ [BlockStart, Delta, Stop], St4}
+    end.
+
+%% A call with no buffered fragments and no authoritative arguments is
+%% still a call with EMPTY input: Anthropic's tool_use input is an
+%% object, and clients reconstruct it from the partial_json text.
+responses_tool_args(Args0, #tool_acc{}) when is_binary(Args0), Args0 =/= <<>> ->
+    Args0;
+responses_tool_args(_, #tool_acc{args = Rev}) when Rev =/= [] ->
+    iolist_to_binary(lists:reverse(Rev));
+responses_tool_args(_, _) ->
+    <<"{}">>.
+
+%% Anthropic tool_use.input must be a JSON OBJECT; a provider that
+%% streamed [] / null / a scalar is not a complete call and must fail
+%% closed (same rule as tool_args_complete/1).
+valid_tool_args(Bin) when is_binary(Bin) ->
+    case thoas:decode(Bin) of
+        {ok, Map} when is_map(Map) -> true;
+        _ -> false
+    end;
+valid_tool_args(_) ->
+    false.
+
+%% Resolve a call's accumulator key from either identifier. Events in
+%% one dialect may not carry the same fields on every frame, so the
+%% lookup prefers an ALREADY-KNOWN call (matched by output_index or
+%% item_id) and fails closed when the two identifiers point at
+%% different in-flight calls. This prevents one call from splitting
+%% into two accumulators (duplicate tool_use or a half-call abort).
+responses_tool_key(D, St) ->
+    OI = maps:get(<<"output_index">>, D, undefined),
+    ItemId = maps:get(<<"item_id">>, D, undefined),
+    HasOI = is_integer(OI),
+    HasItem = is_binary(ItemId) andalso ItemId =/= <<>>,
+    ByItem =
+        case HasItem of
+            true -> responses_find_tool(ItemId, St);
+            false -> none
+        end,
+    case {HasOI, HasItem, ByItem} of
+        {true, true, {ok, Key}} ->
+            case responses_key_exists(OI, St) andalso Key =/= OI of
+                true -> undefined;
+                false -> Key
+            end;
+        {true, true, none} ->
+            OI;
+        {true, false, _} ->
+            OI;
+        {false, true, {ok, Key}} ->
+            Key;
+        {false, true, none} ->
+            %% The done frame is the first one to carry an item_id
+            %% while buffered call(s) exist (their fragments carried
+            %% only output_index): the link is genuinely ambiguous.
+            %% Fail closed rather than emit a spurious empty call or
+            %% attach this payload to the wrong accumulator.
+            case map_size(St#sse_st.pending_tools) of
+                0 -> ItemId;
+                _ -> undefined
+            end;
+        {false, false, _} ->
+            undefined
+    end.
+
+responses_key_exists(Key, St) ->
+    maps:is_key(Key, St#sse_st.pending_tools) orelse
+        maps:is_key(Key, St#sse_st.tools).
+
+responses_find_tool(ItemId, St) ->
+    case find_tool_in(maps:to_list(St#sse_st.pending_tools), ItemId) of
+        {ok, _} = Ok -> Ok;
+        none -> find_tool_in(maps:to_list(St#sse_st.tools), ItemId)
+    end.
+
+find_tool_in([], _ItemId) ->
+    none;
+find_tool_in([{Key, #tool_acc{item_id = I, id = C}} | _Rest], ItemId) when
+    I =:= ItemId; C =:= ItemId
+->
+    {ok, Key};
+find_tool_in([_ | Rest], ItemId) ->
+    find_tool_in(Rest, ItemId).
+
+responses_call_id(Item) ->
+    case maps:get(<<"call_id">>, Item, undefined) of
+        C when is_binary(C), C =/= <<>> -> C;
+        _ -> bin_or(maps:get(<<"id">>, Item, undefined), undefined)
+    end.
+
+responses_tool_room(Key, St) ->
+    maps:is_key(Key, St#sse_st.pending_tools) orelse
+        maps:is_key(Key, St#sse_st.tools) orelse
+        map_size(St#sse_st.pending_tools) + map_size(St#sse_st.tools) <
+            ?TOOL_CALLS_PER_STREAM_CAP.
+
+responses_tool_store(Key, CallId, Name, ItemId, St) ->
+    case maps:get(Key, St#sse_st.pending_tools, undefined) of
+        undefined ->
+            St#sse_st{pending_tools = (St#sse_st.pending_tools)#{Key => #tool_acc{
+                id = CallId, name = Name, item_id = ItemId
+            }}};
+        TA ->
+            TA1 = TA#tool_acc{
+                id = first_defined(CallId, TA#tool_acc.id),
+                name = first_defined(Name, TA#tool_acc.name),
+                item_id = first_defined(ItemId, TA#tool_acc.item_id)
+            },
+            St#sse_st{pending_tools = (St#sse_st.pending_tools)#{Key => TA1}}
+    end.
+
+responses_pending(Key, St) ->
+    case maps:get(Key, St#sse_st.pending_tools, undefined) of
+        undefined ->
+            case responses_tool_room(Key, St) of
+                true -> {#tool_acc{}, St};
+                false -> {error, tool_args_cap, St}
+            end;
+        TA ->
+            {TA, St}
+    end.
+
+responses_anthropic_terminal(D, Kind, St) ->
+    Resp = responses_response_map(D),
+    Usage0 = maps:get(<<"usage">>, Resp, #{}),
+    Usage =
+        case is_map(Usage0) of
+            true -> Usage0;
+            _ -> #{}
+        end,
+    In = int_or_undef(maps:get(<<"input_tokens">>, Usage, undefined)),
+    Out = int_or_undef(maps:get(<<"output_tokens">>, Usage, undefined)),
+    St1 = merge_tokens(St, In, Out),
+    case map_size(St1#sse_st.pending_tools) of
+        0 ->
+            Stop = responses_anthropic_stop(Kind, Resp, St1),
+            St2 = St1#sse_st{finish_sent = true, stop_reason = Stop},
+            {Frames, St3} = finalize_anthropic_normal(St2),
+            {ok, Frames, St3#sse_st{terminal_sent = true}};
+        _ ->
+            %% The provider terminated with buffered tool arguments that
+            %% never got a .done: a half call must never be emitted.
+            {error, translate_unsupported, St1}
+    end.
+
+responses_anthropic_stop(<<"incomplete">>, Resp, _St) ->
+    case maps:get(<<"incomplete_details">>, Resp, #{}) of
+        #{<<"reason">> := <<"content_filter">>} -> <<"refusal">>;
+        _ -> <<"max_tokens">>
+    end;
+responses_anthropic_stop(_, _Resp, St) ->
+    case map_size(St#sse_st.tools) of
+        0 -> <<"end_turn">>;
+        _ -> <<"tool_use">>
+    end.
+
+%%%-------------------------------------------------------------------
 %%% finalize_sse/3 — exactly one terminator
 %%%-------------------------------------------------------------------
 
@@ -4598,12 +5322,21 @@ finalize_sse(anthropic_messages, normal, #sse_st{open_tool = Open} = St) when Op
                 anthropic_messages, {error, upstream, <<"truncated tool arguments">>}, St
             );
         {ToolFrames, St1} ->
-            {Frames, St2} = finalize_anthropic_normal(St1),
+            {Frames, St2} = finalize_anthropic_normal(anthropic_tool_stop(St1)),
             {ok, ToolFrames ++ Frames, St2#sse_st{terminal_sent = true}}
     end;
+finalize_sse(anthropic_messages, normal, #sse_st{pending_tools = P} = St) when
+    map_size(P) > 0
+->
+    %% Provider-Responses -> Anthropic: an EOF with buffered tool
+    %% arguments never received their .done — emitting the half call
+    %% would hand the client a truncated tool_use.
+    finalize_sse(
+        anthropic_messages, {error, upstream, <<"stream ended inside a tool call">>}, St
+    );
 finalize_sse(anthropic_messages, normal, St) ->
-    {Frames, St1} = finalize_anthropic_normal(St),
-    {ok, Frames, St1#sse_st{terminal_sent = true}};
+    {Frames, St2} = finalize_anthropic_normal(anthropic_tool_stop(St)),
+    {ok, Frames, St2#sse_st{terminal_sent = true}};
 finalize_sse(openai_responses, normal, #sse_st{open_tool = Open} = St) when Open =/= undefined ->
     %% EOF inside a tool call: the ONE decode at close decides —
     %% complete args close the item normally, truncated args take the
@@ -4659,6 +5392,19 @@ finalize_sse(openai_responses, {error, Kind, Msg}, St) ->
         }
     ),
     {ok, Created ++ [Failed], St1#sse_st{terminal_sent = true}}.
+
+%% A stream that already emitted tool_use blocks and then EOFs without
+%% a finish must still report tool_use — the client only executes
+%% tools when stop_reason says so. An explicit upstream finish
+%% (finish_sent) stays authoritative. Applied on BOTH anthropic EOF
+%% paths: the open_tool close path and the plain path.
+anthropic_tool_stop(St) ->
+    case {St#sse_st.finish_sent, map_size(St#sse_st.tools)} of
+        {false, N} when N > 0 ->
+            St#sse_st{finish_sent = true, stop_reason = <<"tool_use">>};
+        _ ->
+            St
+    end.
 
 %% The anthropic normal-EOF tail: start (if never sent), a zero-content
 %% block for an empty face, close, delayed message_delta, message_stop.

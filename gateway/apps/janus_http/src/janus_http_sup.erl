@@ -178,7 +178,12 @@ master_routes() ->
         %% in the chat pipeline — ANY client speaking the OpenAI files
         %% shapes works against ANY chat-family upstream. Knob `files`.
         {"/v1/files", janus_http_files, []},
-        {"/v1/files/[...]", janus_http_files, []}
+        {"/v1/files/[...]", janus_http_files, []},
+        %% Anthropic CountTokens (server-side estimate): registered
+        %% separately because agent_routes/0 is the FOUR-FACE protocol
+        %% registry advertised by /readyz, and count_tokens is a
+        %% Messages-face sub-resource, not a fifth agent face.
+        {"/v1/messages/count_tokens", janus_http_count_tokens, []}
     ] ++ [{Path, Handler, []} || {Path, Handler, _Proto} <- agent_routes()] ++ [
         %% Modality plugins (spec 2026-10-07): static dispatch,
         %% each route fronts one plugin module.
