@@ -853,11 +853,7 @@ async def test_provider_listing(
             raw = await egress.read_body_capped(resp)
     except Exception as e:
         code = "timeout" if "Timeout" in type(e).__name__ else "transport"
-        message = (
-            "upstream did not answer in 20s"
-            if code == "timeout"
-            else str(e)[:200]
-        )
+        message = "upstream did not answer in 20s" if code == "timeout" else str(e)[:200]
         return {
             "ok": False,
             "kind": "error",

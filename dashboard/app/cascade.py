@@ -813,14 +813,11 @@ async def restore_for_provider(
                     model_id = route.get("model_id")
                     if model_id is None:
                         continue
-                    upstream = await tx.fetchval(
-                        "SELECT name FROM models WHERE id = $1", model_id
-                    )
+                    upstream = await tx.fetchval("SELECT name FROM models WHERE id = $1", model_id)
                 if not upstream:
                     continue
                 listing_on = await tx.fetchval(
-                    "SELECT enabled FROM provider_models "
-                    "WHERE provider_id = $1 AND name = $2",
+                    "SELECT enabled FROM provider_models " "WHERE provider_id = $1 AND name = $2",
                     provider_id,
                     upstream,
                 )

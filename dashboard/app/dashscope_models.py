@@ -15,7 +15,11 @@ from __future__ import annotations
 
 import json
 import logging
+from typing import TYPE_CHECKING
 from urllib.parse import urlparse
+
+if TYPE_CHECKING:
+    import httpx
 
 logger = logging.getLogger("janus.dashboard.dashscope_models")
 

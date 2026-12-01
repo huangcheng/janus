@@ -681,9 +681,7 @@ async def list_passkeys(user: dict = Depends(require_auth)):
 
 
 @router.delete("/passkeys/{credential_id}")
-async def delete_passkey(
-    credential_id: str, request: Request, user: dict = Depends(require_auth)
-):
+async def delete_passkey(credential_id: str, request: Request, user: dict = Depends(require_auth)):
     body = await _json(request)
     password = body.get("password")
     if not isinstance(password, str):
@@ -692,9 +690,7 @@ async def delete_passkey(
     if acct is None:
         raise _err(409, "setup_required", "no operator account")
     if acct["password_hash"] is not None and not verify_password(acct["password_hash"], password):
-        await record_auth_event(
-            "passkey_delete", False, _client_ip(request), user.get("sub", "?")
-        )
+        await record_auth_event("passkey_delete", False, _client_ip(request), user.get("sub", "?"))
         raise _err(401, "invalid_credentials", "wrong password")
     from ..database import execute
 

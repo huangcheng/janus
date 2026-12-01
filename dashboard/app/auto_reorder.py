@@ -242,9 +242,7 @@ async def _node_get(path: str, cache: dict, max_age: float = 5.0) -> dict | None
                 verify = probe_urls.tls_verify()
                 # Connect-time pin + capped body (security audit run-2):
                 # same H1/H4 contract as nodes.poll_node.
-                client = egress.pinned_async_client(
-                    node["stats_host"], timeout=5.0, verify=verify
-                )
+                client = egress.pinned_async_client(node["stats_host"], timeout=5.0, verify=verify)
                 if client is None:
                     egress.note_skipped_no_token(node["name"], node["stats_host"])
                 else:

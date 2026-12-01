@@ -270,9 +270,7 @@ async def run_decisions_probe(provider_id: int, user: dict = Depends(require_aut
             http_status, parsed = None, None
         else:
             try:
-                async with client, client.stream(
-                    "POST", url, headers=headers, json=body
-                ) as resp:
+                async with client, client.stream("POST", url, headers=headers, json=body) as resp:
                     http_status = resp.status_code
                     raw = await egress.read_body_capped(resp)
                 try:
