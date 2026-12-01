@@ -70,7 +70,14 @@ rewrite_image() {
         mv $file.new $file
         docker compose $compose_args up -d --no-deps '$svc'
     " 2>&1 | grep -vE "orphan containers|^$" || return 1
-    ssh_node "$host" "docker inspect '$svc' --format '   running={{.Config.Image}}'"
+    # The compose service name is not the container name (the project
+    # prefixes it: service `dashboard` runs as `janus-dashboard`), so the
+    # running image is read through compose, never by the bare service name.
+    ssh_node "$MASTER_HOST" "
+        cd '$REMOTE_STACK_DIR'
+        cid=\$(docker compose $compose_args ps -q '$svc')
+        docker inspect \"\$cid\" --format '   running={{.Config.Image}}'
+    "
 }
 
 record_state() {
@@ -149,23 +156,34 @@ dashboard)
     refuse_known_bad "$TAG"
     IMAGE="$DASH_IMAGE:$TAG"
     say "== dashboard + temporal worker -> $IMAGE (master only)"
-    prev="$(ssh_node "$MASTER_HOST" "docker inspect janus-dashboard --format '{{.Config.Image}}'" 2>/dev/null | sed 's/.*://')"
-    say "   current: ${prev:-<none>}  target: $TAG"
-    if [[ "$prev" == "$TAG" ]]; then say "   web console already on target"; else
-        if [[ "$DRY_RUN" -eq 1 ]]; then say "   (dry-run) would rewrite dashboard + janus-worker and recreate both";
+    web_prev="$(ssh_node "$MASTER_HOST" "docker inspect janus-dashboard --format '{{.Config.Image}}'" 2>/dev/null | sed 's/.*://')"
+    worker_prev="$(ssh_node "$MASTER_HOST" "docker inspect janus-worker --format '{{.Config.Image}}'" 2>/dev/null | sed 's/.*://')"
+    say "   web console: ${web_prev:-<none>}  temporal worker: ${worker_prev:-<none>}  target: $TAG"
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        say "   (dry-run) would roll whichever role is not on target"
+    else
+        image_exists "$IMAGE" || die "image not found (registry or master): $IMAGE"
+        mkdir -p "$STATE_DIR"; echo "${web_prev:-none}" >"$STATE_DIR/previous-dashboard-tag"; echo "$TAG" >"$STATE_DIR/current-dashboard-tag"
+        # Each role rolls on its own: a half-finished roll (web done, worker
+        # not) must be resumable by re-running this command, and the worker
+        # must not depend on the web console having been off-target.
+        if [[ "$web_prev" != "$TAG" ]]; then
+            rewrite_image "$MASTER_HOST" "$IMAGE" dashboard docker-compose.yml "" || die "dashboard roll FAILED (previous tag recorded: ${web_prev:-none})"
         else
-            mkdir -p "$STATE_DIR"; echo "${prev:-none}" >"$STATE_DIR/previous-dashboard-tag"; echo "$TAG" >"$STATE_DIR/current-dashboard-tag"
-            image_exists "$IMAGE" || die "image not found (registry or master): $IMAGE"
-            rewrite_image "$MASTER_HOST" "$IMAGE" dashboard docker-compose.yml "" || die "dashboard roll FAILED (previous tag recorded: ${prev:-none})"
-            rewrite_image "$MASTER_HOST" "$IMAGE" janus-worker deploy/docker-compose.temporal.yml "-f docker-compose.yml -f deploy/docker-compose.temporal.yml" || die "temporal worker roll FAILED — web is on $TAG, worker is not; re-run: $0 dashboard $TAG"
-            printf '   web health: '
-            ok=0; for _ in $(seq 1 12); do
-                ssh_node "$MASTER_HOST" "docker inspect janus-dashboard --format '{{.State.Health.Status}}'" 2>/dev/null | grep -q healthy && { ok=1; break; }
-                ssh_node "$MASTER_HOST" "wget -qO- http://127.0.0.1:8091/ >/dev/null 2>&1 || curl -s -o /dev/null http://127.0.0.1:8091/" && { ok=1; break; }
-                sleep 5
-            done
-            [[ "$ok" -eq 1 ]] && say "OK" || die "web console did not become healthy after the roll"
+            say "   web console already on target"
         fi
+        if [[ "$worker_prev" != "$TAG" ]]; then
+            rewrite_image "$MASTER_HOST" "$IMAGE" janus-worker deploy/docker-compose.temporal.yml "-f docker-compose.yml -f deploy/docker-compose.temporal.yml" || die "temporal worker roll FAILED — web is on $TAG, worker is not; re-run: $0 dashboard $TAG"
+        else
+            say "   temporal worker already on target"
+        fi
+        printf '   web health: '
+        ok=0; for _ in $(seq 1 12); do
+            ssh_node "$MASTER_HOST" "docker inspect janus-dashboard --format '{{.State.Health.Status}}'" 2>/dev/null | grep -q healthy && { ok=1; break; }
+            ssh_node "$MASTER_HOST" "wget -qO- http://127.0.0.1:8091/ >/dev/null 2>&1 || curl -s -o /dev/null http://127.0.0.1:8091/" && { ok=1; break; }
+            sleep 5
+        done
+        [[ "$ok" -eq 1 ]] && say "OK" || die "web console did not become healthy after the roll"
     fi
     ;;
 rollback)

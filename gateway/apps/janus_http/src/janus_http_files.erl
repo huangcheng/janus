@@ -327,25 +327,36 @@ public_base(Req) ->
         S when is_list(S), S =/= "" ->
             iolist_to_binary(string:trim(S, trailing, "/"));
         _ ->
-            %% The listener's own scheme unless a front proxy says
-            %% otherwise (production terminates TLS and forwards
-            %%  x-forwarded-proto; the e2e talks plain http).
-            Scheme =
-                case cowboy_req:header(<<"x-forwarded-proto">>, Req, <<>>) of
-                    <<"http">> -> <<"http">>;
-                    <<"https">> -> <<"https">>;
-                    _ -> cowboy_req:scheme(Req)
-                end,
-            %% Keep a non-default port (dev/e2e runs on :8080); the front
-            %% proxy in production forwards the public host on 443.
-            Port = cowboy_req:port(Req),
-            Default = case Scheme of <<"http">> -> 80; _ -> 443 end,
-            PortSuffix =
-                case Port =:= Default of
-                    true -> <<>>;
-                    false -> <<":", (integer_to_binary(Port))/binary>>
+            %% Behind a front proxy (production: Caddy terminates TLS and
+            %% forwards x-forwarded-proto) the public port is the PROXY's
+            %% — never the listener's (the first live roll minted
+            %% `https://host:80/…` from the listener port and no provider
+            %% could fetch it). x-forwarded-port wins when present.
+            %% Direct connections (e2e, dev) keep a non-default listener
+            %% port so the URL stays reachable.
+            Forwarded = cowboy_req:header(<<"x-forwarded-proto">>, Req, <<>>),
+            {Scheme, PortSuffix} =
+                case Forwarded of
+                    <<"http">> ->
+                        {<<"http">>, forwarded_port_suffix(Req, <<"80">>)};
+                    <<"https">> ->
+                        {<<"https">>, forwarded_port_suffix(Req, <<"443">>)};
+                    _ ->
+                        S = cowboy_req:scheme(Req),
+                        P = cowboy_req:port(Req),
+                        Default = case S of <<"http">> -> 80; _ -> 443 end,
+                        case P =:= Default of
+                            true -> {S, <<>>};
+                            false -> {S, <<":", (integer_to_binary(P))/binary>>}
+                        end
                 end,
             <<Scheme/binary, "://", (cowboy_req:host(Req))/binary, PortSuffix/binary>>
+    end.
+
+forwarded_port_suffix(Req, DefaultPort) ->
+    case cowboy_req:header(<<"x-forwarded-port">>, Req, <<>>) of
+        P when byte_size(P) > 0, P =/= DefaultPort -> <<":", P/binary>>;
+        _ -> <<>>
     end.
 
 too_large_message(Purpose) ->
