@@ -5052,7 +5052,7 @@ responses_tool_emit(Key, Name0, Args0, St) ->
             {ok, [], St};
         _ ->
             case responses_pending(Key, St) of
-                {error, _, _} = Err -> Err;
+                {error, _, _, _} = Err -> Err;
                 {TA, St1} -> responses_tool_emit_acc(Key, Name0, Args0, TA, St1)
             end
     end.
