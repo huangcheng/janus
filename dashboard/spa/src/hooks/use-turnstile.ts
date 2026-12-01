@@ -75,30 +75,37 @@ export function turnstileFailureText(failure: TurnstileFailure, errorCode: strin
 // ask again instead of waiting on a promise that never settles (the abandoned
 // script may still land; api.js is idempotent, so a second copy is harmless).
 let loader: Promise<void> | null = null
+// bumped per request so an abandoned attempt can only release itself
+let loaderSeq = 0
 function loadTurnstile(): Promise<void> {
   if (window.turnstile) return Promise.resolve()
   if (!loader) {
+    const seq = ++loaderSeq
     loader = new Promise((resolve, reject) => {
       const script = document.createElement("script")
       script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit"
       script.async = true
+      let timer: number | null = null
       const release = () => {
-        loader = null
+        if (timer !== null) window.clearTimeout(timer)
+        if (loaderSeq === seq) loader = null
       }
       script.onerror = () => {
         release()
         reject(new Error("turnstile script failed to load"))
       }
       script.onload = () => {
-        if (window.turnstile) resolve()
-        else {
+        if (window.turnstile) {
+          release()
+          resolve()
+        } else {
           // a proxy answering 200 with HTML, a captive portal, an extension
           // that strips the script: loaded, but no API
           release()
           reject(new Error("turnstile script loaded without the API"))
         }
       }
-      window.setTimeout(() => {
+      timer = window.setTimeout(() => {
         if (!window.turnstile) {
           release()
           reject(new Error("turnstile script did not load in time"))
