@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useRef, useState } from "react"
+import { FormEvent, ReactNode, useEffect, useState } from "react"
 import { useNavigate } from "@tanstack/react-router"
 import { ArrowRight, Fingerprint, LoaderCircle } from "lucide-react"
 import { api, setToken } from "../api"
@@ -16,58 +16,11 @@ import {
 import { Field, FieldFooter, FieldGroup, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { Separator } from "@/components/ui/separator"
-import { b64urlToBuffer, bufferToB64url } from "@/lib/base64url"
+import { b64urlToBuffer, bufferToB64url } from "../lib/base64url"
+import { turnstileFailureText, useTurnstile } from "../hooks/use-turnstile"
 
+// Baked at build time (Dockerfile ARG). Empty = no human verification.
 const TURNSTILE_SITEKEY = (import.meta.env.VITE_TURNSTILE_SITEKEY as string | undefined)?.trim() || ""
-const TURNSTILE_SCRIPT = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit"
-
-type TurnstileApi = {
-  render: (
-    el: HTMLElement,
-    opts: {
-      sitekey: string
-      action?: string
-      theme?: "light" | "dark" | "auto"
-      /** Expands to the host width (min ~300px) so it aligns with full-width controls. */
-      size?: "normal" | "compact" | "flexible"
-      callback?: (token: string) => void
-      "expired-callback"?: () => void
-      "error-callback"?: () => void
-    },
-  ) => string
-  reset: (widgetId?: string) => void
-  remove: (widgetId?: string) => void
-}
-
-declare global {
-  interface Window {
-    turnstile?: TurnstileApi
-  }
-}
-
-function loadTurnstileScript(): Promise<TurnstileApi> {
-  if (window.turnstile) return Promise.resolve(window.turnstile)
-  return new Promise((resolve, reject) => {
-    const existing = document.querySelector<HTMLScriptElement>(`script[src^="${TURNSTILE_SCRIPT.split("?")[0]}"]`)
-    if (existing) {
-      const wait = () => {
-        if (window.turnstile) resolve(window.turnstile)
-        else setTimeout(wait, 50)
-      }
-      wait()
-      return
-    }
-    const script = document.createElement("script")
-    script.src = TURNSTILE_SCRIPT
-    script.async = true
-    script.onload = () => {
-      if (window.turnstile) resolve(window.turnstile)
-      else reject(new Error("Turnstile API missing after script load"))
-    }
-    script.onerror = () => reject(new Error("failed to load Turnstile"))
-    document.head.appendChild(script)
-  })
-}
 
 type AuthStatus = {
   configured: boolean
@@ -87,16 +40,13 @@ export function Login() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [status, setStatus] = useState<AuthStatus | null>(null)
-  const [turnstileToken, setTurnstileToken] = useState<string | null>(null)
-  const widgetIdRef = useRef<string | null>(null)
-  const containerRef = useRef<HTMLDivElement | null>(null)
-
-  const resetTurnstile = () => {
-    if (widgetIdRef.current && window.turnstile) {
-      window.turnstile.reset(widgetIdRef.current)
-      setTurnstileToken(null)
-    }
-  }
+  // Both POSTs on the credentials step (password, passkey verify) must carry a
+  // widget response when a sitekey is baked in; the TOTP step needs none.
+  const turnstile = useTurnstile(TURNSTILE_SITEKEY, theme === "dark" ? "dark" : "light")
+  // One predicate feeds the gates and the widget so they cannot drift into
+  // "disabled with nothing to solve".
+  const needsHumanCheck = TURNSTILE_SITEKEY !== ""
+  const humanChecked = !needsHumanCheck || turnstile.token !== ""
 
   useEffect(() => {
     api<AuthStatus>("/auth/status").then(setStatus).catch(() => setStatus(null))
@@ -106,44 +56,15 @@ export function Login() {
     if (status && !status.configured) nav({ to: "/setup" })
   }, [status, nav])
 
-  useEffect(() => {
-    if (!TURNSTILE_SITEKEY || challengeToken || !containerRef.current) return
-    let cancelled = false
-    loadTurnstileScript()
-      .then((ts) => {
-        if (cancelled || !containerRef.current || widgetIdRef.current) return
-        widgetIdRef.current = ts.render(containerRef.current, {
-          sitekey: TURNSTILE_SITEKEY,
-          theme: theme === "dark" ? "dark" : "light",
-          size: "flexible",
-          action: "login",
-          callback: (t) => setTurnstileToken(t),
-          "expired-callback": () => setTurnstileToken(null),
-          "error-callback": () => setTurnstileToken(null),
-        })
-      })
-      .catch(() => {})
-    return () => {
-      cancelled = true
-      // Theme changes must replace the iframe, not just the React prop. Also
-      // prevents stale widgets when moving to the TOTP step or unmounting.
-      if (widgetIdRef.current && window.turnstile) {
-        window.turnstile.remove(widgetIdRef.current)
-        widgetIdRef.current = null
-        setTurnstileToken(null)
-      }
-    }
-  }, [theme, challengeToken, status])
-
   async function submitPassword(e: FormEvent) {
     e.preventDefault()
     setBusy(true)
     setError(null)
     try {
       const body: Record<string, string> = { username, password }
-      if (TURNSTILE_SITEKEY) {
-        if (!turnstileToken) throw new Error("complete the human verification first")
-        body.turnstile_token = turnstileToken
+      if (needsHumanCheck) {
+        if (!turnstile.token) throw new Error("complete the human verification first")
+        body.turnstile_token = turnstile.token
       }
       const res = await api<{ token: string }>("/auth/login", {
         method: "POST",
@@ -158,8 +79,10 @@ export function Login() {
         setError(null)
       } else {
         setError(err.message || "sign in failed")
-        resetTurnstile()
       }
+      // the password POST spent the widget response either way (the TOTP step
+      // needs none; going Back must find a fresh widget, not a dead token)
+      if (needsHumanCheck) turnstile.reset()
     } finally {
       setBusy(false)
     }
@@ -190,7 +113,13 @@ export function Login() {
   async function passkeyLogin() {
     setBusy(true)
     setError(null)
+    // only a verify POST spends the widget response: a cancelled OS prompt
+    // or a failed assertion leaves the token perfectly good
+    let posted = false
     try {
+      if (needsHumanCheck && !turnstile.token) {
+        throw new Error("complete the human verification first")
+      }
       const opts = await api<{
         challenge: string
         rpId: string
@@ -211,11 +140,13 @@ export function Login() {
       })) as PublicKeyCredential | null
       if (!cred) throw new Error("passkey cancelled")
       const response = cred.response as AuthenticatorAssertionResponse
+      posted = true
       const res = await api<{ token: string }>("/auth/login/passkey/verify", {
         method: "POST",
         body: {
           id: cred.id,
           challenge: opts.challenge,
+          turnstile_token: needsHumanCheck ? turnstile.token : undefined,
           response: {
             clientDataJSON: bufferToB64url(response.clientDataJSON),
             authenticatorData: bufferToB64url(response.authenticatorData),
@@ -227,6 +158,7 @@ export function Login() {
       nav({ to: "/" })
     } catch (err: any) {
       setError(err.message || "passkey sign in failed")
+      if (posted && needsHumanCheck) turnstile.reset()
     } finally {
       setBusy(false)
     }
@@ -234,6 +166,26 @@ export function Login() {
 
   const hasPasskey = status?.has_passkey ?? false
   const heading = challengeToken ? "Two-factor verification" : "Sign in"
+  const failureText = turnstileFailureText(turnstile.failure, turnstile.errorCode)
+  // the widget's footnote: the cause with a Retry, else a line only once the
+  // check is genuinely slow, else nothing
+  let widgetNote: ReactNode = null
+  if (turnstile.failure) {
+    widgetNote = (
+      <div role="alert" className="flex items-start justify-between gap-3 text-sm text-destructive">
+        <span>{failureText}</span>
+        <Button type="button" variant="ghost" size="sm" onClick={turnstile.reset}>
+          Retry
+        </Button>
+      </div>
+    )
+  } else if (turnstile.waiting) {
+    widgetNote = (
+      <p role="status" className="text-xs text-muted-foreground">
+        Verifying you are human…
+      </p>
+    )
+  }
 
   return (
     <AuthShell title={heading} footer={<span>Operator accounts are managed in Account settings</span>}>
@@ -308,8 +260,15 @@ export function Login() {
                     required
                   />
                 </Field>
-                {TURNSTILE_SITEKEY && <div ref={containerRef} />}
-                <Button type="submit" className="w-full" disabled={busy || (TURNSTILE_SITEKEY ? !turnstileToken : false)}>
+                {needsHumanCheck && (
+                  <Field>
+                    {/* visible on purpose; the reserved height keeps the form
+                        from jumping when the widget renders */}
+                    <div key={turnstile.epoch} ref={turnstile.attach} className="min-h-[65px]" />
+                    {widgetNote}
+                  </Field>
+                )}
+                <Button type="submit" className="w-full" disabled={busy || !humanChecked}>
                   {busy && <LoaderCircle className="animate-spin" />}
                   Sign in
                   {!busy && <ArrowRight />}
@@ -330,7 +289,7 @@ export function Login() {
                 variant="outline"
                 className="w-full"
                 onClick={passkeyLogin}
-                disabled={busy}
+                disabled={busy || !humanChecked}
               >
                 <Fingerprint />
                 Use passkey

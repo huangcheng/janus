@@ -100,8 +100,9 @@ def _allowed_origins_for(request: Request) -> set[str]:
 
 
 async def _turnstile_ok(body: dict, request: Request) -> None:
-    """Turnstile gate on the password step. Failures 403 and do NOT
-    count toward lockout (bot traffic, not credential guessing)."""
+    """Turnstile gate on the browser credential endpoints (password step and
+    passkey verify). Failures 403 and do NOT count toward lockout (bot
+    traffic, not credential guessing)."""
     if not config.turnstile_secret:
         return
     raw = body.get("turnstile_token")
@@ -352,6 +353,10 @@ async def passkey_verify(request: Request):
     ip = _client_ip(request)
     if await is_locked(ip):
         raise _err(429, "locked", "too many failed attempts")
+    # Same gate as the password step, before the one-time challenge is
+    # consumed: a passkey assertion is a browser credential endpoint too, and
+    # the SPA sends the widget response with the verification.
+    await _turnstile_ok(body, request)
 
     required = ("id", "response")
     if any(k not in body for k in required):
