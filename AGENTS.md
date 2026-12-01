@@ -64,10 +64,19 @@ database, not in git.
 - Migrations live in `gateway/apps/janus_core/priv/migrations/` and
   run automatically at gateway boot; additive only, rolling-deploy
   safe.
-- Deployment: `dashboard/scripts/deploy_prod.sh` (docker or bare
-  metal per node — two independent paths, no migration between
-  them). Fleet specifics live ONLY in `gateway/deploy/inventory.env`
-  (gitignored; see the `.example`).
+- Deployment: `scripts/deploy/fleet.sh` is the one ship path —
+  `deploy <tag> [--master|--workers]`, `dashboard <tag>` (web console +
+  Temporal worker together), `rollback [tag]`, `status`. Master first,
+  health-gated per node, previous tag recorded before anything moves.
+  Its topology comes from an inventory file that never enters git
+  (`~/.janus/deploy/inventory.local`, template in
+  `scripts/deploy/inventory.example`); `gateway/deploy/inventory.env`
+  is the per-node env twin (gitignored; see the `.example`).
+  `dashboard/scripts/deploy_prod.sh` is deprecated (its leader check
+  cannot pass on a registry-pinned fleet) and refuses to run without
+  `JANUS_LEGACY_DEPLOY=1`. What runs where is a Prometheus query:
+  `janus_build_info{commit}` per node, `janus_worker_build_info` for the
+  pool — every build path stamps `JANUS_GIT_SHA` and `JANUS_BUILD_AT`.
 
 ### Module size and peels (OCR-scannable granularity)
 

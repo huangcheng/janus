@@ -1,0 +1,199 @@
+#!/usr/bin/env bash
+# Janus fleet deploy — the ONE ship path for the gateway fleet.
+#
+#   scripts/deploy/fleet.sh deploy <tag> [--master|--workers|--all] [--dry-run]
+#   scripts/deploy/fleet.sh dashboard <tag> [--dry-run]
+#   scripts/deploy/fleet.sh rollback [<tag>] [--master|--workers] [--dry-run]
+#   scripts/deploy/fleet.sh status
+#
+# `deploy` rolls a pinned gateway image tag across the nodes, master first,
+# one node at a time, health-gating each one; the previous tag is recorded
+# BEFORE anything is replaced so `rollback` always has somewhere to go.
+# `dashboard` rolls the web console and the Temporal worker (which ships
+# inside the same image) together on the master, so the two roles never
+# drift a release apart again.
+#
+# Configuration comes from the environment or from an inventory file
+# (JANUS_DEPLOY_INVENTORY, default ~/.janus/deploy/inventory.local) — the
+# fleet topology never lives in this repository. See inventory.example.
+# A missing variable is an error: there are no site-specific defaults.
+set -uo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib.sh
+. "$HERE/lib.sh"
+
+usage() { sed -n '2,15p' "${BASH_SOURCE[0]}" >&2; exit 2; }
+CMD="${1:-}"; shift || true
+
+DRY_RUN=0; SCOPE="all"
+for arg in "$@"; do
+    case "$arg" in
+    --workers) SCOPE="workers" ;;
+    --master) SCOPE="master" ;;
+    --dry-run) DRY_RUN=1 ;;
+    --*) die "unknown flag: $arg" ;;
+    esac
+done
+
+fleet_config
+
+current_tag() {
+    ssh_node "$1" "docker inspect janus --format '{{.Config.Image}}'" 2>/dev/null | sed 's/.*://'
+}
+
+health_ok() {
+    local host="$1" role="$2"
+    if [[ "$role" == "master" ]]; then
+        ssh_node "$host" "docker exec janus wget -qO- http://127.0.0.1:8080/healthz" >/dev/null 2>&1
+    else
+        # Workers have no public agent port; their loopback admin plane
+        # (JANUS_ADMIN_BIND=127.0.0.1) answers /healthz unauthenticated.
+        ssh_node "$host" "docker exec janus wget -qO- http://127.0.0.1:8090/healthz" >/dev/null 2>&1
+    fi
+}
+
+rewrite_image() {
+    # Rewrite ONLY the image line of one compose service, on the node, from
+    # an awk program shipped as a file (inlining it through ssh recreates
+    # the quoting bugs that once silently rewrote nothing).
+    local host="$1" image="$2" svc="$3" file="$4" compose_args="$5"
+    ssh_node "$host" "cat > /tmp/janus_set_image.awk" <"$HERE/set_image.awk" || return 1
+    ssh_node "$host" "
+        set -e
+        cd '$REMOTE_STACK_DIR'
+        docker pull '$image' >/dev/null
+        cp -n $file $file.bak-\$(date +%Y%m%d-%H%M%S)
+        awk -v img='$image' -v svc='$svc' -f /tmp/janus_set_image.awk $file > $file.new
+        [ -s $file.new ] || { echo 'empty rewrite'; exit 1; }
+        grep -q 'image: $image' $file.new || { echo 'rewrite did not apply the target image'; exit 1; }
+        mv $file.new $file
+        docker compose $compose_args up -d --no-deps '$svc'
+    " 2>&1 | grep -vE "orphan containers|^$" || return 1
+    ssh_node "$host" "docker inspect '$svc' --format '   running={{.Config.Image}}'"
+}
+
+record_state() {
+    local prev="$1" tag="$2" node="$3"
+    echo "$prev" >"$STATE_DIR/previous-tag"
+    echo "$tag" >"$STATE_DIR/current-tag"
+    echo "$node" >"$STATE_DIR/last-node"
+}
+
+refuse_known_bad() {
+    local tag="$1"
+    for bad in ${KNOWN_BAD_TAGS:-}; do
+        [[ "$tag" == "$bad" ]] && die "refusing tag $tag: it is in KNOWN_BAD_TAGS (crash-loops the master at boot); deploy a fixed build"
+    done
+}
+
+image_exists() {
+    local image="$1"
+    docker manifest inspect "$image" >/dev/null 2>&1 && return 0
+    # The operator's docker may not be logged in: probe from the master.
+    ssh_node "$MASTER_HOST" "docker manifest inspect '$image'" >/dev/null 2>&1 && return 0
+    # A tag that exists only on the master (built there, never pushed) is
+    # acceptable for the dashboard roll, not for the gateway fleet.
+    ssh_node "$MASTER_HOST" "docker image inspect '$image'" >/dev/null 2>&1
+}
+
+deploy_node() {
+    local host="$1" image="$2" tag="$3"
+    local role="worker"; [[ "$host" == "$MASTER_HOST" ]] && role="master"
+    local prev; prev="$(current_tag "$host")"
+    say ""; say "== $host ($role)"
+    say "   current: ${prev:-<none>}"
+    say "   target : $tag"
+    if [[ "$prev" == "$tag" ]]; then say "   already on target — skipping"; return 0; fi
+    if [[ "$DRY_RUN" -eq 1 ]]; then say "   (dry-run) would pull $image and recreate janus"; return 0; fi
+    record_state "$prev" "$tag" "$host"
+    if ! rewrite_image "$host" "$image" janus docker-compose.yml ""; then
+        die "$host: pull/recreate FAILED — node may be on a partial state; run: fleet.sh rollback"
+    fi
+    printf '   health: '
+    local ok=0
+    for _ in $(seq 1 12); do
+        if health_ok "$host" "$role"; then ok=1; break; fi
+        sleep 5
+    done
+    if [[ "$ok" -eq 1 ]]; then say "OK"; return 0; fi
+    say "FAILED"
+    echo "$prev" >"$STATE_DIR/previous-tag"
+    die "$host: health check failed after deploy — STOPPING rollout. Roll back with: fleet.sh rollback"
+}
+
+case "$CMD" in
+deploy)
+    TAG="${1:-}"; [[ -n "$TAG" ]] || usage
+    refuse_known_bad "$TAG"
+    IMAGE="$GW_IMAGE:$TAG"
+    say "== deploy $TAG"; say "== image $IMAGE"; say "== fleet  master=$MASTER_HOST workers=[$WORKER_HOSTS]"
+    say ""; say "== verifying the image exists"
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        say "   (dry-run) registry check skipped"
+    else
+        image_exists "$IMAGE" || die "image not found on registry or master: $IMAGE (build and push first)"
+        say "   ok"
+    fi
+    case "$SCOPE" in
+    master) deploy_node "$MASTER_HOST" "$IMAGE" "$TAG" ;;
+    workers) for h in $WORKER_HOSTS; do deploy_node "$h" "$IMAGE" "$TAG"; done ;;
+    all)
+        deploy_node "$MASTER_HOST" "$IMAGE" "$TAG"
+        for h in $WORKER_HOSTS; do deploy_node "$h" "$IMAGE" "$TAG"; done ;;
+    esac
+    say ""; say "== deploy complete: $TAG"; say "   rollback with: $0 rollback"
+    ;;
+dashboard)
+    TAG="${1:-}"; [[ -n "$TAG" ]] || usage
+    refuse_known_bad "$TAG"
+    IMAGE="$DASH_IMAGE:$TAG"
+    say "== dashboard + temporal worker -> $IMAGE (master only)"
+    prev="$(ssh_node "$MASTER_HOST" "docker inspect janus-dashboard --format '{{.Config.Image}}'" 2>/dev/null | sed 's/.*://')"
+    say "   current: ${prev:-<none>}  target: $TAG"
+    if [[ "$prev" == "$TAG" ]]; then say "   web console already on target"; else
+        if [[ "$DRY_RUN" -eq 1 ]]; then say "   (dry-run) would rewrite dashboard + janus-worker and recreate both";
+        else
+            mkdir -p "$STATE_DIR"; echo "${prev:-none}" >"$STATE_DIR/previous-dashboard-tag"; echo "$TAG" >"$STATE_DIR/current-dashboard-tag"
+            image_exists "$IMAGE" || die "image not found (registry or master): $IMAGE"
+            rewrite_image "$MASTER_HOST" "$IMAGE" dashboard docker-compose.yml "" || die "dashboard roll FAILED (previous tag recorded: ${prev:-none})"
+            rewrite_image "$MASTER_HOST" "$IMAGE" janus-worker deploy/docker-compose.temporal.yml "-f docker-compose.yml -f deploy/docker-compose.temporal.yml" || die "temporal worker roll FAILED — web is on $TAG, worker is not; re-run: $0 dashboard $TAG"
+            printf '   web health: '
+            ok=0; for _ in $(seq 1 12); do
+                ssh_node "$MASTER_HOST" "docker inspect janus-dashboard --format '{{.State.Health.Status}}'" 2>/dev/null | grep -q healthy && { ok=1; break; }
+                ssh_node "$MASTER_HOST" "wget -qO- http://127.0.0.1:8091/ >/dev/null 2>&1 || curl -s -o /dev/null http://127.0.0.1:8091/" && { ok=1; break; }
+                sleep 5
+            done
+            [[ "$ok" -eq 1 ]] && say "OK" || die "web console did not become healthy after the roll"
+        fi
+    fi
+    ;;
+rollback)
+    TAG="${1:-}"
+    # Only a leading non-flag argument is the tag; `rollback --master` means
+    # "previous tag, master only".
+    if [[ -n "$TAG" && "$TAG" != --* ]]; then shift; else TAG=""; fi
+    [[ -n "$TAG" ]] || TAG="$(cat "$STATE_DIR/previous-tag" 2>/dev/null || true)"
+    [[ -n "$TAG" && "$TAG" != "none" ]] || die "no previous-tag recorded and no tag given"
+    refuse_known_bad "$TAG"
+    IMAGE="$GW_IMAGE:$TAG"
+    say "== rollback to $TAG ($SCOPE)"
+    case "$SCOPE" in
+    master) deploy_node "$MASTER_HOST" "$IMAGE" "$TAG" ;;
+    workers) for h in $WORKER_HOSTS; do deploy_node "$h" "$IMAGE" "$TAG"; done ;;
+    all) deploy_node "$MASTER_HOST" "$IMAGE" "$TAG"; for h in $WORKER_HOSTS; do deploy_node "$h" "$IMAGE" "$TAG"; done ;;
+    esac
+    say "== rollback complete: $TAG"
+    ;;
+status)
+    say "== fleet (ssh)"
+    for h in $MASTER_HOST $WORKER_HOSTS; do
+        role="worker"; [[ "$h" == "$MASTER_HOST" ]] && role="master"
+        printf '   %-10s %-7s tag=%s running=%s\n' "$h" "$role" "$(current_tag "$h")" "$(ssh_node "$h" "docker inspect janus --format '{{.State.Status}}'" 2>/dev/null)"
+    done
+    say "== dashboard (master)"
+    ssh_node "$MASTER_HOST" "docker inspect janus-dashboard janus-worker --format '{{.Name}} {{.Config.Image}}'" 2>/dev/null |
+        sed -E 's#^/##; s#/[^/ ]*:#: #' | sed 's/^/   /'
+    ;;
+*) usage ;;
+esac

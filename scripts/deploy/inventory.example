@@ -1,0 +1,24 @@
+# Operator inventory for scripts/deploy/fleet.sh — COPY to
+# ~/.janus/deploy/inventory.local (gitignored by design) and fill in.
+# This file holds placeholders only; the real topology never enters git.
+
+# ssh aliases from the operator's ~/.ssh/config, never host literals here.
+export JANUS_MASTER_HOST="master-alias"
+export JANUS_WORKER_HOSTS="worker-a worker-b worker-c"
+
+# Image repositories WITHOUT a tag; fleet.sh appends :<tag>.
+export JANUS_GW_IMAGE="registry.example/gateway"
+export JANUS_DASH_IMAGE="registry.example/dashboard"
+
+# Where the compose stack lives on every node, and where the deploy
+# scripts record previous/current tags for rollback.
+export JANUS_REMOTE_STACK_DIR="/opt/stacks/janus"
+export JANUS_STATE_DIR="$HOME/.janus/state"
+
+# Space-separated tags that crash-loop the master at boot; refused before
+# the registry is touched. Keep the reason next to each tag in your local
+# copy.
+# export JANUS_KNOWN_BAD_TAGS=""
+
+# Per-node ssh timeout for pull + recreate (seconds).
+# export SSH_TIMEOUT=300

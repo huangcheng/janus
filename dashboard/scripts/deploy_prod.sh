@@ -1,4 +1,17 @@
 #!/usr/bin/env bash
+# DEPRECATED ship path. Its leader check compares a locally loaded
+# janus-gw:latest against nodes whose compose pins the registry tag, so it
+# cannot pass on this fleet, and it rolls neither the Temporal worker nor
+# the workers' JANUS_ADMIN_BIND. The one ship path is now
+#   scripts/deploy/fleet.sh deploy|dashboard|rollback|status
+# (see scripts/deploy/README.md). Set JANUS_LEGACY_DEPLOY=1 to run this
+# script anyway (bare-metal nodes it still knows how to build for).
+if [[ -z "${JANUS_LEGACY_DEPLOY:-}" ]]; then
+    echo "deploy_prod.sh is deprecated: use scripts/deploy/fleet.sh (README there)." >&2
+    echo "Set JANUS_LEGACY_DEPLOY=1 to run it regardless." >&2
+    exit 2
+fi
+#
 # Build, gate on the LOCAL e2e suite, then deploy to the three
 # production nodes and run a READ-ONLY smoke check.
 #
