@@ -1685,6 +1685,76 @@
    },
    "targets": [],
    "content": "Open live traces in Explore (TraceQL search works for service/status selections; look a single trace up by id via `/api/traces/<id>`):\n\n- [All janus-gateway traces, last 1h](/explore?orgId=1&left=%7B%22range%22%3A%20%7B%22from%22%3A%20%22now-1h%22%2C%20%22to%22%3A%20%22now%22%7D%2C%20%22datasource%22%3A%20%7B%22type%22%3A%20%22tempo%22%2C%20%22uid%22%3A%20%22P214B5B846CF3925F%22%7D%2C%20%22queries%22%3A%20%5B%7B%22refId%22%3A%20%22A%22%2C%20%22queryType%22%3A%20%22traceql%22%2C%20%22query%22%3A%20%22%7Bresource.service.name%3D%5C%22janus-gateway%5C%22%7D%22%2C%20%22limit%22%3A%2020%7D%5D%7D)\n- [Error spans only, last 1h](/explore?orgId=1&left=%7B%22range%22%3A%20%7B%22from%22%3A%20%22now-1h%22%2C%20%22to%22%3A%20%22now%22%7D%2C%20%22datasource%22%3A%20%7B%22type%22%3A%20%22tempo%22%2C%20%22uid%22%3A%20%22P214B5B846CF3925F%22%7D%2C%20%22queries%22%3A%20%5B%7B%22refId%22%3A%20%22A%22%2C%20%22queryType%22%3A%20%22traceql%22%2C%20%22query%22%3A%20%22%7Bresource.service.name%3D%5C%22janus-gateway%5C%22%20%26%26%20status%3Derror%7D%22%2C%20%22limit%22%3A%2020%7D%5D%7D)\n- `janus_build_info{commit}` above tells you which build produced them; the exporter keeps every 5xx / worker_lost / cap-trip trace regardless of the sampling ratio."
+  },
+  {
+   "type": "stat",
+   "title": "Workers up (scraped)",
+   "description": "sum(up{job=\"janus-gateway-worker\"}) — the four worker nodes' loopback admin planes, reached through the contabo tunnels/proxy; 4 = all scraping. Their own series (dist, exporter, build_info{commit}) are labelled node=… under job janus-gateway-worker.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "PBFA97CFB590B2093"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "PBFA97CFB590B2093"
+     },
+     "expr": "sum(up{job=\"janus-gateway-worker\"}) or on() vector(0)",
+     "instant": true,
+     "refId": "A"
+    }
+   ],
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ]
+    },
+    "colorMode": "value",
+    "graphMode": "none",
+    "textMode": "value",
+    "orientation": "auto"
+   },
+   "fieldConfig": {
+    "defaults": {
+     "mappings": [
+      {
+       "type": "value",
+       "options": {
+        "4": {
+         "text": "4/4",
+         "color": "green",
+         "index": 0
+        }
+       }
+      }
+     ],
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "red",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 4
+       }
+      ]
+     },
+     "min": 0,
+     "max": 4
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "x": 0,
+    "y": 51,
+    "w": 6,
+    "h": 4
+   },
+   "id": 205
   }
  ],
  "preload": false,
