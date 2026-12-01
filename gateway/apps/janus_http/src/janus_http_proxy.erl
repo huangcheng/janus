@@ -1420,6 +1420,11 @@ translate_chunk(ClientProto, ProviderProto, Chunk, Req2) ->
                                 %% setting, the limit in force, and the value that
                                 %% crossed it.
                                 put(janus_sse_state, StNext),
+                                %% A cap trip is a 400, so it never passes
+                                %% the 5xx force rule — keep its trace
+                                %% explicitly: it is exactly the request an
+                                %% operator needs to see.
+                                janus_http_proxy_otel:force_sample(CapKind),
                                 throw(
                                     {janus_translate, limit,
                                         janus_protocol_translate:cap_error_text(

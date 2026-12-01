@@ -21,8 +21,13 @@
     maybe_observe_genai_duration/1,
     row_span_ids/0,
     attempt_spans/0,
-    ttfc_seconds/0
+    ttfc_seconds/0,
+    force_sample/1
 ]).
+
+%% Tail-sampling decisions (eunit: pure over the sampler flag, the forced
+%% flag and the terminal status).
+-export([keep_trace/2, force_status/1]).
 
 -define(SPAN_KEEP, 8).
 
@@ -164,10 +169,19 @@ gen_ai_provider(Route) ->
 %% SpanKind SERVER with `http.*' attributes: the `http.route' is the
 %% matched route TEMPLATE, never the concrete path, because a path
 %% contains ids and would be unbounded cardinality.
+%%
+%% Tail-based sampling: the span opens for EVERY request (the traces
+%% signal on), sampled or not, and the export decision is made at the
+%% terminal path — the ratio sample keeps the trace, and so does any
+%% forced outcome (5xx, worker_lost, a cap trip). At 5 % a 500 would
+%% otherwise leave no trace 95 % of the time. The response header and
+%% the usage ledger still honour the START decision (see
+%% response_span_id/2 and row_span_ids/0), so nothing claims a span
+%% that is not going to exist.
 open_server_span(Method, Path) ->
     try
         Trace = get(janus_trace),
-        case janus_trace:sampled(Trace) of
+        case traces_on(Trace) of
             false ->
                 undefined;
             true ->
@@ -220,6 +234,12 @@ close_server_span(Status) ->
                     end,
                 Finished = janus_otel_span:finish(Span1, Status),
                 put(janus_otel_server_span, Finished),
+                %% Tail-based rule #1: a 5xx always keeps its trace,
+                %% whatever the ratio sampler decided at the start.
+                case force_status(Status) of
+                    true -> put(janus_otel_force_sample, Status);
+                    false -> ok
+                end,
                 _ = janus_trace:set_log_span(undefined),
                 ok
         end
@@ -232,7 +252,7 @@ close_server_span(Status) ->
 open_attempt_span(ProviderProto, Route, Map, WantStream) ->
     try
         Trace = get(janus_trace),
-        case janus_trace:sampled(Trace) of
+        case traces_on(Trace) of
             false ->
                 undefined;
             true ->
@@ -507,19 +527,66 @@ nonzero(V) -> V.
 %% backend that ingests a batch in order sees the parent after its
 %% children. OTLP does not require it, but a human tailing the collector
 %% log finds it easier.
+%%
+%% Tail-based rule #2: the spans exist for every request, but only a
+%% kept trace (ratio-sampled, or forced by a 5xx / worker_lost / cap
+%% trip) is exported; the rest are dropped here, before the exporter.
 export_request_spans() ->
     try
-        case get(janus_otel_server_span) of
-            undefined ->
+        case export_decision() of
+            false ->
                 ok;
-            Server ->
-                _ = [janus_otel_export:record(S) || S <- lists:reverse(attempt_spans())],
-                janus_otel_export:record(Server),
-                ok
+            true ->
+                case get(janus_otel_server_span) of
+                    undefined ->
+                        ok;
+                    Server ->
+                        _ = [
+                            janus_otel_export:record(S)
+                         || S <- lists:reverse(attempt_spans())
+                        ],
+                        janus_otel_export:record(Server),
+                        ok
+                end
         end
     catch
         _:_ -> ok
     end.
+
+%% @doc Mark this request's trace as must-keep regardless of the ratio
+%% decision. Called from the paths whose outcome is interesting but whose
+%% status is not a 5xx (a cap trip is a 400). Idempotent, total.
+force_sample(Reason) ->
+    try
+        put(janus_otel_force_sample, Reason),
+        ok
+    catch
+        _:_ -> ok
+    end.
+
+%% The pure decision: the start-time sampler, or any forced outcome.
+keep_trace(Sampled, Force) when is_boolean(Sampled) ->
+    Sampled orelse Force =/= undefined.
+
+%% A 5xx terminal status forces the trace. 4xx do not: the bench noise
+%% and client base_url mistakes that dominate production 4xx would flood
+%% the collector (cap trips force themselves explicitly).
+force_status(Status) when is_integer(Status), Status >= 500 ->
+    true;
+force_status(_) ->
+    false.
+
+%% Spans open for every request while the traces signal is on; with the
+%% signal off (or no trace context) every helper stays a no-op.
+traces_on(undefined) ->
+    false;
+traces_on(Trace) when is_tuple(Trace) ->
+    janus_telemetry:signal_enabled(traces);
+traces_on(_) ->
+    false.
+
+export_decision() ->
+    keep_trace(janus_trace:sampled(get(janus_trace)), get(janus_otel_force_sample)).
 
 %% @doc Spans recorded for this request, newest first. Read by the usage
 %% writer to stamp span ids on the ledger.
@@ -530,19 +597,26 @@ attempt_spans() ->
     end.
 
 %% Span identity for a ledger row: the request's SERVER span and the
-%% attempt's CLIENT span. Both are `null' when unsampled, which is
-%% correct - an unsampled request has no span to join to, and writing a
-%% fabricated id would make the ledger lie.
+%% attempt's CLIENT span. Both are `null` for a trace that will not be
+%% exported (unsampled and not forced), which is correct - there is no
+%% span to join to, and writing an id for a span the exporter drops
+%% would make the ledger lie. Runs after close_server_span/1, so a 5xx
+%% has already raised the force flag.
 row_span_ids() ->
-    Server =
-        case get(janus_otel_server_span) of
-            undefined -> null;
-            S -> janus_otel_span:id(S)
-        end,
-    Client =
-        case attempt_spans() of
-            [Latest | _] -> janus_otel_span:id(Latest);
-            [] -> null
-        end,
-    #{span_id => Client, parent_span_id => Server}.
+    case export_decision() of
+        false ->
+            #{span_id => null, parent_span_id => null};
+        true ->
+            Server =
+                case get(janus_otel_server_span) of
+                    undefined -> null;
+                    S -> janus_otel_span:id(S)
+                end,
+            Client =
+                case attempt_spans() of
+                    [Latest | _] -> janus_otel_span:id(Latest);
+                    [] -> null
+                end,
+                #{span_id => Client, parent_span_id => Server}
+    end.
 

@@ -33,6 +33,8 @@
 %% Exported for eunit (instream gate): the error-class mapping must not
 %% degrade the new code into the terminal worker_error family.
 -export([map_gun_error/1]).
+%% Exported for eunit: the tail-sampling decision over (trace, status).
+-export([keep_job_span/2, force_job/1]).
 
 -define(PDICT_CREDITS, janus_worker_credits).
 -define(PDICT_SEQ, janus_worker_seq).
@@ -204,7 +206,7 @@ open_job_span(Fields) ->
 open_job_span_1(Fields) ->
     try
         Trace = get(janus_trace),
-        case janus_trace:sampled(Trace) of
+        case traces_on(Trace) of
             false ->
                 ok;
             true ->
@@ -271,7 +273,11 @@ parent_span_id(Fields) ->
     end.
 
 %% Close and export the span. Called from the `after' block, so it runs
-%% on every exit path including a crash.
+%% on every exit path including a crash. Tail-based like the master: the
+%% CLIENT span opens for every job while traces are on, and is exported
+%% when the trace was ratio-sampled OR the provider answered 5xx — the
+%% master cannot recall a span this node already dropped, so an upstream
+%% 5xx must be kept here to appear in the master's forced trace.
 close_job_span() ->
     try
         case get(?PDICT_SPAN) of
@@ -281,12 +287,38 @@ close_job_span() ->
                 EraseSpan = erase(?PDICT_SPAN),
                 _ = EraseSpan,
                 Finished = janus_otel_span:finish(Span, job_status()),
-                janus_otel_export:record(Finished),
+                case keep_job_span(get(janus_trace), job_status()) of
+                    true -> janus_otel_export:record(Finished);
+                    false -> ok
+                end,
                 ok
         end
     catch
         _:_ -> ok
     end.
+
+%% No trace context on the wire: no trace to join, so nothing is kept
+%% (`janus_trace:sampled(undefined)' is deliberately permissive; the
+%% span was never opened in that case, and the decision says so too).
+keep_job_span(undefined, _Status) ->
+    false;
+keep_job_span(Trace, Status) ->
+    janus_trace:sampled(Trace) orelse force_job(Status).
+
+%% An upstream 5xx keeps the job span regardless of the sampler.
+force_job(Status) when is_integer(Status), Status >= 500 ->
+    true;
+force_job(_) ->
+    false.
+
+%% Spans open for every job while the traces signal is on; with the
+%% signal off (or no trace context) the helpers stay no-ops.
+traces_on(undefined) ->
+    false;
+traces_on(Trace) when is_tuple(Trace) ->
+    janus_telemetry:signal_enabled(traces);
+traces_on(_) ->
+    false.
 
 %% The status this job reported upstream. `done' carries the provider's
 %% HTTP status; a timeout/timeout-class abort has none, so UNSET is

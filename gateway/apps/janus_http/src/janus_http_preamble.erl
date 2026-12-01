@@ -99,11 +99,14 @@ read(Req0, Opts) when is_map(Opts) ->
     ok = janus_trace:set_log_context(Trace),
     %% The response `traceparent' names the SERVER span when one was
     %% recorded — a client linking to it lands on a real span, not a
-    %% minted id nobody owns.
+    %% minted id nobody owns. With tail-based sampling a span is opened
+    %% for every request, but only a sampled trace is guaranteed to be
+    %% exported, so an unsampled trace keeps the honest x-trace-id-only
+    %% response.
     Req1 = janus_request_id:set_trace_response_headers(
         cowboy_req:set_resp_header(<<"x-request-id">>, ReqId, Req0),
         Trace,
-        span_id_of(ServerSpan)
+        response_span_id(Trace, ServerSpan)
     ),
     put(janus_request_id, ReqId),
     %% Quota charge idempotency must NOT key on the client-controlled
@@ -294,5 +297,15 @@ error_envelope(_Face, Code, Msg) ->
 span_id_of(Span) ->
     case janus_otel_span:is_span(Span) of
         true -> janus_otel_span:id(Span);
+        false -> undefined
+    end.
+
+%% The response names the SERVER span only for a ratio-sampled trace: a
+%% tail-forced trace is decided after the response is on the wire, and an
+%% unsampled one may have its spans dropped, so the honest response for
+%% those is x-trace-id only.
+response_span_id(Trace, Span) ->
+    case janus_trace:sampled(Trace) of
+        true -> span_id_of(Span);
         false -> undefined
     end.
