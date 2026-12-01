@@ -5002,26 +5002,30 @@ responses_tool_fragment(D, St) ->
 
 responses_tool_fragment_pending(Key, F, ItemId, St) ->
     case responses_pending(Key, St) of
-        {error, _, _} = Err ->
+        {error, _, _, _} = Err ->
             Err;
         {TA, St1} when is_record(TA, tool_acc) ->
             TA0 = TA#tool_acc{
                 item_id = first_defined(ItemId, TA#tool_acc.item_id)
             },
-            case
-                TA0#tool_acc.args_bytes + byte_size(F) > ?TOOL_ARGS_PER_CALL_CAP orelse
-                    St1#sse_st.total_args + byte_size(F) > ?TOOL_ARGS_TOTAL_CAP
-            of
+            %% Same ceilings as every other tool path — the hot tool_cap/1
+            %% settings, not the compile-time defaults — and the same 4-tuple
+            %% cap trip the chat->anthropic direction returns: that is the
+            %% only tool_args_cap shape janus_http_proxy:translate_chunk/4
+            %% finishes (a bare 3-tuple would be a case_clause there).
+            PerCall = TA0#tool_acc.args_bytes + byte_size(F),
+            Total = St1#sse_st.total_args + byte_size(F),
+            case PerCall > tool_cap(per_call) orelse Total > tool_cap(total) of
                 true ->
-                    {error, tool_args_cap, St1};
+                    {error, tool_args_cap, args_cap_info(PerCall, Total), St1};
                 false ->
                     TA1 = TA0#tool_acc{
                         args = [F | TA0#tool_acc.args],
-                        args_bytes = TA0#tool_acc.args_bytes + byte_size(F)
+                        args_bytes = PerCall
                     },
                     {ok, [], St1#sse_st{
                         pending_tools = (St1#sse_st.pending_tools)#{Key => TA1},
-                        total_args = St1#sse_st.total_args + byte_size(F)
+                        total_args = Total
                     }}
             end
     end.
@@ -5208,7 +5212,7 @@ responses_tool_room(Key, St) ->
     maps:is_key(Key, St#sse_st.pending_tools) orelse
         maps:is_key(Key, St#sse_st.tools) orelse
         map_size(St#sse_st.pending_tools) + map_size(St#sse_st.tools) <
-            ?TOOL_CALLS_PER_STREAM_CAP.
+            tool_cap(calls).
 
 responses_tool_store(Key, CallId, Name, ItemId, St) ->
     case maps:get(Key, St#sse_st.pending_tools, undefined) of
@@ -5230,7 +5234,15 @@ responses_pending(Key, St) ->
         undefined ->
             case responses_tool_room(Key, St) of
                 true -> {#tool_acc{}, St};
-                false -> {error, tool_args_cap, St}
+                %% 4-tuple cap trip with cap_info(), the shape the proxy's
+                %% translate_chunk finishes; `calls` is the ceiling here.
+                false ->
+                    {error, tool_args_cap,
+                        cap_info(
+                            calls,
+                            map_size(St#sse_st.pending_tools) + map_size(St#sse_st.tools)
+                        ),
+                        St}
             end;
         TA ->
             {TA, St}

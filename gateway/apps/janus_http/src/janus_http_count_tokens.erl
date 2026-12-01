@@ -182,6 +182,7 @@ reply_json(Status, Map, Req, State) ->
         Req
     ),
     bump_metrics(Status, Req),
+    finish_span(Status),
     {ok, Req1, State}.
 
 %% A 5xx is an internal crash, already logged by handle_guarded/4 — it
@@ -223,7 +224,23 @@ reply_error_body(Status, Type, Msg, Req, State) ->
         Req
     ),
     bump_metrics(Status, Req),
+    finish_span(Status),
     {ok, Req1, State}.
+
+%% The preamble opened the SERVER span in janus_http_preamble:read/2, but
+%% this handler replies itself instead of delegating to
+%% janus_http_proxy:handle/5, so it must close and export the span too —
+%% otherwise a sampled count_tokens trace ends in a span no collector ever
+%% sees. Both helpers are total and no-ops when no span was opened
+%% (unsampled trace), and the reply is already on the wire at this point,
+%% so telemetry can never turn a good reply into a failure.
+finish_span(Status) ->
+    try
+        _ = janus_http_proxy:close_server_span(Status),
+        _ = janus_http_proxy:export_request_spans()
+    catch
+        _:_ -> ok
+    end.
 
 %% One source with janus_http_auth's 401 labels: classify the path so
 %% auth rejects and handler replies share the same series.
