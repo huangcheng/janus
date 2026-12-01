@@ -51,3 +51,24 @@ is absent** — a build from a lineage without the exporter modules shows red
 switched off, 1 = exporting. A bare `sum(...) or vector(0)` panel cannot
 make that distinction: it renders a healthy-looking 0 while the emitter is
 missing.
+
+## Dashboards as code
+
+`janus-overview.json` is the source of truth and is kept byte-equal to the
+live dashboard (it is a plain export, not hand-formatted). Edit the JSON,
+then `GRAFANA_AUTH=user:password ./push_dashboard.sh push janus-overview`;
+after a UI edit, `… pull janus-overview` re-exports live into the file.
+Grafana's own admin password baked into the compose no longer works (it was
+changed in the UI), so `GRAFANA_AUTH` is your own login and is never stored.
+
+## Build provenance
+
+The bottom row answers "what is actually running": `当前构建 (commit)` and
+`构建时间 (built_at)` read `janus_build_info{commit,built_at}` — the
+`JANUS_GIT_SHA` / `JANUS_BUILD_AT` the build command stamped (every build
+path does: the CI `docker` workflow, the operator build script and
+`deploy_prod.sh`) — and `Fleet 构建` lists `janus_worker_build_info`, the
+sha each pool member reported in its hello. Differing commits in that table
+mean a mixed-image fleet; a commit that is not on `main` means production
+runs something the repository does not have (how the 2026-11-30 lineage gap
+was found — the hard way, by escripting the release's beams).

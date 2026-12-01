@@ -53,7 +53,8 @@
     otel_export_last_error => {gauge, <<"1 while the last export attempt is still failing, labelled with the failure class. Absent after a success.">>},
     uptime_seconds => {gauge, <<"VM wall-clock uptime.">>},
     workers_available => {gauge, <<"Dispatchable worker pool members (hello'd, non-draining).">>},
-    build_info => {untyped, <<"Build/version info.">>},
+    build_info => {untyped, <<"Build/version info: version, commit (JANUS_GIT_SHA) and built_at (JANUS_BUILD_AT, RFC 3339).">>},
+    worker_build_info => {gauge, <<"Per pool member: the git sha reported in its hello (1 per node) — a mixed-image fleet shows differing commits here.">>},
     %% Scheduler v2.1 series (spec Part C.1 — pool series are master-
     %% only; dist counters render on every node).
     sched_geo_match_total => {counter, <<"Scheduler picks by geo comparator source.">>},
@@ -149,6 +150,7 @@
     uptime_seconds => <<"s">>,
     workers_available => <<"{worker}">>,
     build_info => <<"1">>,
+    worker_build_info => <<"1">>,
     sched_geo_match_total => <<"{pick}">>,
     sched_dispatch_local_total => <<"{dispatch}">>,
     sched_dispatch_worker_total => <<"{dispatch}">>,

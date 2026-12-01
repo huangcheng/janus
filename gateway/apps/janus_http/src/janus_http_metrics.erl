@@ -19,6 +19,9 @@
 %% Wire-enc series builder (spec 2026-10-12-wire-compression D9 —
 %% eunit: pure over the pool's aggregated wire_enc view).
 -export([wire_enc_rows/1]).
+%% Per-worker build provenance rows (v2.1 C.3 — eunit: pure over the
+%% pool's workers list).
+-export([worker_build_rows/1]).
 
 init(Req0, State) ->
     Req =
@@ -98,7 +101,11 @@ render(Req) ->
                 {usage_writer_buffered_rows, Buffered, #{}},
                 {uptime_seconds, WallMs div 1000, #{}},
                 {workers_available, workers_available_gauge(), #{}},
-                {build_info, 1, #{<<"version">> => Version}}
+                {build_info, 1, #{
+                    <<"version">> => Version,
+                    <<"commit">> => janus_build:sha(),
+                    <<"built_at">> => janus_build:built_at()
+                }}
             ] ++ fleet_gauges() ++ SchedGauges ++ ExportGauges,
         Body = janus_metrics_render:render(Rows, Gauges),
         cowboy_req:reply(200, #{
@@ -418,6 +425,25 @@ pool_gauges(Pid, Stats) ->
      || {{N, P}, _Ms, _Source, _SampledAt, ExpiresAt, Ewma, _Count} <- RttRows,
         ExpiresAt > Now,
         is_number(Ewma)
+    ]
+    ++ worker_build_rows(Workers).
+
+%% worker_build_info{node, commit} — the git sha each pool member
+%% reported in its hello (v2.1 C.3), one series per node, so a
+%% mixed-image fleet is visible at a glance in a table panel next to the
+%% master's own build_info. A member whose hello carried no sha is
+%% skipped rather than rendered as an "unknown" row (/stats/sched still
+%% lists it).
+worker_build_rows(Workers) ->
+    [
+        {worker_build_info, 1, #{
+            <<"node">> => janus_metrics:to_bin(N),
+            <<"commit">> => Sha
+        }}
+     || #{node := N, git_sha := Sha} <- Workers,
+        is_binary(Sha),
+        Sha =/= <<"unknown">>,
+        Sha =/= <<>>
     ].
 
 %% The B.1 success signal: the pool gen_server's mailbox depth. 0 on a

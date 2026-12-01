@@ -49,5 +49,10 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          # Provenance the running container can see (image labels cannot):
+          # janus_build_info{commit,built_at} + the worker hello git_sha.
+          build-args: |
+            JANUS_GIT_SHA=${{ github.sha }}
+            JANUS_BUILD_AT=${{ github.event.head_commit.timestamp || 'unknown' }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

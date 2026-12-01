@@ -1551,7 +1551,7 @@ if [ "$SMOKE_ONLY" -eq 0 ]; then
     docker build --platform "$SHIP_PLATFORM" -t janus-dashboard:latest . >/dev/null
   fi
   if [ -n "$DOCKER_NODES" ]; then
-    docker build --platform "$SHIP_PLATFORM" --build-arg JANUS_GIT_SHA="$GW_SHA" -t janus:dashboard "$GW_SRC" >/dev/null
+    docker build --platform "$SHIP_PLATFORM" --build-arg JANUS_GIT_SHA="$GW_SHA" --build-arg "JANUS_BUILD_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)" -t janus:dashboard "$GW_SRC" >/dev/null
   fi
 
   # ---- B-D8 pre-ship verify gate: when ANY inventory node is bare,

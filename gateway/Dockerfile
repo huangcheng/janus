@@ -141,6 +141,11 @@ FROM ${ERLANG_ALPINE_BASE}
 ARG JANUS_GIT_SHA=unknown
 LABEL org.opencontainers.image.revision="${JANUS_GIT_SHA}"
 ENV JANUS_GIT_SHA=${JANUS_GIT_SHA}
+# Build instant (RFC 3339 UTC) so two images from one commit stay
+# distinguishable; rides janus_build_info{built_at} the same way.
+ARG JANUS_BUILD_AT=unknown
+LABEL org.opencontainers.image.created="${JANUS_BUILD_AT}"
+ENV JANUS_BUILD_AT=${JANUS_BUILD_AT}
 WORKDIR /opt/janus
 COPY --from=build /app/_build/prod/rel/janus ./
 RUN mkdir -p /var/lib/janus &&     addgroup -S janus && adduser -S janus -G janus &&     chown -R janus:janus /opt/janus /var/lib/janus

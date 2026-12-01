@@ -1,672 +1,1417 @@
 {
- "uid": "janus-overview",
- "title": "Janus Gateway",
- "timezone": "browser",
- "schemaVersion": 39,
- "refresh": "30s",
- "time": {
-  "from": "now-6h",
-  "to": "now"
+ "annotations": {
+  "list": [
+   {
+    "builtIn": 1,
+    "datasource": {
+     "type": "grafana",
+     "uid": "-- Grafana --"
+    },
+    "enable": true,
+    "hide": true,
+    "iconColor": "rgba(0, 211, 255, 1)",
+    "name": "Annotations & Alerts",
+    "type": "dashboard"
+   }
+  ]
  },
- "templating": {
-  "list": []
- },
+ "editable": true,
+ "fiscalYearStartMonth": 0,
+ "graphTooltip": 0,
+ "links": [],
  "panels": [
   {
-   "type": "stat",
-   "title": "\u8bf7\u6c42 / 1h",
-   "targets": [
-    {
-     "expr": "sum(increase(janus_requests_total[1h])) or vector(0)",
-     "datasource": {
-      "type": "prometheus",
-      "uid": "PBFA97CFB590B2093"
-     },
-     "instant": true
-    }
-   ],
-   "options": {
-    "reduceOptions": {
-     "calcs": [
-      "lastNotNull"
-     ]
-    },
-    "colorMode": "value",
-    "graphMode": "none"
-   },
-   "fieldConfig": {
-    "defaults": {},
-    "overrides": []
-   },
-   "gridPos": {
-    "x": 0,
-    "y": 0,
-    "w": 4,
-    "h": 4
-   }
-  },
-  {
-   "type": "stat",
-   "title": "5xx / 1h",
-   "targets": [
-    {
-     "expr": "sum(increase(janus_requests_total{status_class=\"5xx\"}[1h])) or vector(0)",
-     "datasource": {
-      "type": "prometheus",
-      "uid": "PBFA97CFB590B2093"
-     },
-     "instant": true
-    }
-   ],
-   "options": {
-    "reduceOptions": {
-     "calcs": [
-      "lastNotNull"
-     ]
-    },
-    "colorMode": "value",
-    "graphMode": "none"
-   },
-   "fieldConfig": {
-    "defaults": {},
-    "overrides": []
-   },
-   "gridPos": {
-    "x": 4,
-    "y": 0,
-    "w": 4,
-    "h": 4
-   }
-  },
-  {
-   "type": "stat",
-   "title": "p95 \u5ef6\u8fdf",
-   "targets": [
-    {
-     "expr": "histogram_quantile(0.95, sum(rate(janus_request_duration_seconds_bucket[5m])) by (le))",
-     "datasource": {
-      "type": "prometheus",
-      "uid": "PBFA97CFB590B2093"
-     },
-     "instant": true
-    }
-   ],
-   "options": {
-    "reduceOptions": {
-     "calcs": [
-      "lastNotNull"
-     ]
-    },
-    "colorMode": "value",
-    "graphMode": "none"
-   },
    "fieldConfig": {
     "defaults": {
+     "mappings": [],
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "red",
+        "value": 80
+       }
+      ]
+     }
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 0,
+    "y": 0
+   },
+   "id": 1,
+   "options": {
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "orientation": "auto",
+    "percentChangeColorMode": "standard",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "showPercentChange": false,
+    "textMode": "auto",
+    "wideLayout": true
+   },
+   "pluginVersion": "11.5.1",
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "PBFA97CFB590B2093"
+     },
+     "expr": "sum(increase(janus_requests_total[1h])) or vector(0)",
+     "instant": true,
+     "refId": "A"
+    }
+   ],
+   "title": "请求 / 1h",
+   "type": "stat"
+  },
+  {
+   "fieldConfig": {
+    "defaults": {
+     "mappings": [],
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "red",
+        "value": 80
+       }
+      ]
+     }
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 4,
+    "y": 0
+   },
+   "id": 2,
+   "options": {
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "orientation": "auto",
+    "percentChangeColorMode": "standard",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "showPercentChange": false,
+    "textMode": "auto",
+    "wideLayout": true
+   },
+   "pluginVersion": "11.5.1",
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "PBFA97CFB590B2093"
+     },
+     "expr": "sum(increase(janus_requests_total{status_class=\"5xx\"}[1h])) or vector(0)",
+     "instant": true,
+     "refId": "A"
+    }
+   ],
+   "title": "5xx / 1h",
+   "type": "stat"
+  },
+  {
+   "fieldConfig": {
+    "defaults": {
+     "mappings": [],
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "red",
+        "value": 80
+       }
+      ]
+     },
      "unit": "s"
     },
     "overrides": []
    },
    "gridPos": {
+    "h": 4,
+    "w": 4,
     "x": 8,
-    "y": 0,
-    "w": 4,
-    "h": 4
-   }
-  },
-  {
-   "type": "stat",
-   "title": "\u5728\u7ebf\u6a21\u578b",
+    "y": 0
+   },
+   "id": 3,
+   "options": {
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "orientation": "auto",
+    "percentChangeColorMode": "standard",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "showPercentChange": false,
+    "textMode": "auto",
+    "wideLayout": true
+   },
+   "pluginVersion": "11.5.1",
    "targets": [
     {
-     "expr": "sum(janus_models_serving)",
      "datasource": {
       "type": "prometheus",
       "uid": "PBFA97CFB590B2093"
      },
-     "instant": true
+     "expr": "histogram_quantile(0.95, sum(rate(janus_request_duration_seconds_bucket[5m])) by (le))",
+     "instant": true,
+     "refId": "A"
     }
    ],
-   "options": {
-    "reduceOptions": {
-     "calcs": [
-      "lastNotNull"
-     ]
-    },
-    "colorMode": "value",
-    "graphMode": "none"
-   },
+   "title": "p95 延迟",
+   "type": "stat"
+  },
+  {
    "fieldConfig": {
-    "defaults": {},
+    "defaults": {
+     "mappings": [],
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "red",
+        "value": 80
+       }
+      ]
+     }
+    },
     "overrides": []
    },
    "gridPos": {
+    "h": 4,
+    "w": 4,
     "x": 12,
-    "y": 0,
-    "w": 4,
-    "h": 4
-   }
-  },
-  {
-   "type": "stat",
-   "title": "\u53ef\u7528 worker",
+    "y": 0
+   },
+   "id": 4,
+   "options": {
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "orientation": "auto",
+    "percentChangeColorMode": "standard",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "showPercentChange": false,
+    "textMode": "auto",
+    "wideLayout": true
+   },
+   "pluginVersion": "11.5.1",
    "targets": [
     {
-     "expr": "sum(janus_workers_available)",
      "datasource": {
       "type": "prometheus",
       "uid": "PBFA97CFB590B2093"
      },
-     "instant": true
+     "expr": "sum(janus_models_serving)",
+     "instant": true,
+     "refId": "A"
     }
    ],
-   "options": {
-    "reduceOptions": {
-     "calcs": [
-      "lastNotNull"
-     ]
-    },
-    "colorMode": "value",
-    "graphMode": "none"
-   },
+   "title": "在线模型",
+   "type": "stat"
+  },
+  {
    "fieldConfig": {
-    "defaults": {},
+    "defaults": {
+     "mappings": [],
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "red",
+        "value": 80
+       }
+      ]
+     }
+    },
     "overrides": []
    },
    "gridPos": {
+    "h": 4,
+    "w": 4,
     "x": 16,
-    "y": 0,
-    "w": 4,
-    "h": 4
-   }
-  },
-  {
-   "type": "stat",
-   "title": "\u5df2\u5bfc\u51fa span",
+    "y": 0
+   },
+   "id": 5,
+   "options": {
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "orientation": "auto",
+    "percentChangeColorMode": "standard",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "showPercentChange": false,
+    "textMode": "auto",
+    "wideLayout": true
+   },
+   "pluginVersion": "11.5.1",
    "targets": [
     {
-     "expr": "sum(janus_otel_export_spans_total{result=\"sent\"})",
      "datasource": {
       "type": "prometheus",
       "uid": "PBFA97CFB590B2093"
      },
-     "instant": true
+     "expr": "sum(janus_workers_available)",
+     "instant": true,
+     "refId": "A"
     }
    ],
-   "options": {
-    "reduceOptions": {
-     "calcs": [
-      "lastNotNull"
-     ]
-    },
-    "colorMode": "value",
-    "graphMode": "none"
-   },
+   "title": "可用 worker",
+   "type": "stat"
+  },
+  {
    "fieldConfig": {
-    "defaults": {},
+    "defaults": {
+     "mappings": [],
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "red",
+        "value": 80
+       }
+      ]
+     }
+    },
     "overrides": []
    },
    "gridPos": {
-    "x": 20,
-    "y": 0,
+    "h": 4,
     "w": 4,
-    "h": 4
-   }
-  },
-  {
-   "type": "timeseries",
-   "title": "\u8bf7\u6c42\u901f\u7387 / \u72b6\u6001\u7c7b",
+    "x": 20,
+    "y": 0
+   },
+   "id": 6,
+   "options": {
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "orientation": "auto",
+    "percentChangeColorMode": "standard",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "showPercentChange": false,
+    "textMode": "auto",
+    "wideLayout": true
+   },
+   "pluginVersion": "11.5.1",
    "targets": [
     {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "PBFA97CFB590B2093"
+     },
+     "expr": "sum(janus_otel_export_spans_total{result=\"sent\"})",
+     "instant": true,
+     "refId": "A"
+    }
+   ],
+   "title": "已导出 span",
+   "type": "stat"
+  },
+  {
+   "fieldConfig": {
+    "defaults": {
+     "color": {
+      "mode": "palette-classic"
+     },
+     "custom": {
+      "axisBorderShow": false,
+      "axisCenteredZero": false,
+      "axisColorMode": "text",
+      "axisLabel": "",
+      "axisPlacement": "auto",
+      "barAlignment": 0,
+      "barWidthFactor": 0.6,
+      "drawStyle": "line",
+      "fillOpacity": 6,
+      "gradientMode": "none",
+      "hideFrom": {
+       "legend": false,
+       "tooltip": false,
+       "viz": false
+      },
+      "insertNulls": false,
+      "lineInterpolation": "linear",
+      "lineWidth": 1,
+      "pointSize": 5,
+      "scaleDistribution": {
+       "type": "linear"
+      },
+      "showPoints": "auto",
+      "spanNulls": false,
+      "stacking": {
+       "group": "A",
+       "mode": "none"
+      },
+      "thresholdsStyle": {
+       "mode": "off"
+      }
+     },
+     "mappings": [],
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "red",
+        "value": 80
+       }
+      ]
+     }
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 12,
+    "x": 0,
+    "y": 4
+   },
+   "id": 7,
+   "options": {
+    "legend": {
+     "calcs": [],
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "hideZeros": false,
+     "mode": "single",
+     "sort": "none"
+    }
+   },
+   "pluginVersion": "11.5.1",
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "PBFA97CFB590B2093"
+     },
      "expr": "sum(rate(janus_requests_total[5m])) by (status_class)",
      "legendFormat": "{{status_class}}",
-     "datasource": {
-      "type": "prometheus",
-      "uid": "PBFA97CFB590B2093"
-     }
+     "refId": "A"
     }
    ],
+   "title": "请求速率 / 状态类",
+   "type": "timeseries"
+  },
+  {
    "fieldConfig": {
     "defaults": {
+     "color": {
+      "mode": "palette-classic"
+     },
      "custom": {
+      "axisBorderShow": false,
+      "axisCenteredZero": false,
+      "axisColorMode": "text",
+      "axisLabel": "",
+      "axisPlacement": "auto",
+      "barAlignment": 0,
+      "barWidthFactor": 0.6,
+      "drawStyle": "line",
+      "fillOpacity": 6,
+      "gradientMode": "none",
+      "hideFrom": {
+       "legend": false,
+       "tooltip": false,
+       "viz": false
+      },
+      "insertNulls": false,
+      "lineInterpolation": "linear",
       "lineWidth": 1,
-      "fillOpacity": 6
+      "pointSize": 5,
+      "scaleDistribution": {
+       "type": "linear"
+      },
+      "showPoints": "auto",
+      "spanNulls": false,
+      "stacking": {
+       "group": "A",
+       "mode": "none"
+      },
+      "thresholdsStyle": {
+       "mode": "off"
+      }
+     },
+     "mappings": [],
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "red",
+        "value": 80
+       }
+      ]
      }
     },
     "overrides": []
    },
    "gridPos": {
-    "x": 0,
-    "y": 4,
+    "h": 7,
     "w": 12,
-    "h": 7
-   }
-  },
-  {
-   "type": "timeseries",
-   "title": "\u4e0a\u6e38\u8bf7\u6c42\u901f\u7387 / \u4f9b\u5e94\u5546",
+    "x": 12,
+    "y": 4
+   },
+   "id": 8,
+   "options": {
+    "legend": {
+     "calcs": [],
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "hideZeros": false,
+     "mode": "single",
+     "sort": "none"
+    }
+   },
+   "pluginVersion": "11.5.1",
    "targets": [
     {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "PBFA97CFB590B2093"
+     },
      "expr": "sum(rate(janus_upstream_requests_total[5m])) by (provider)",
      "legendFormat": "{{provider}}",
-     "datasource": {
-      "type": "prometheus",
-      "uid": "PBFA97CFB590B2093"
-     }
+     "refId": "A"
     }
    ],
-   "fieldConfig": {
-    "defaults": {
-     "custom": {
-      "lineWidth": 1,
-      "fillOpacity": 6
-     }
-    },
-    "overrides": []
-   },
-   "gridPos": {
-    "x": 12,
-    "y": 4,
-    "w": 12,
-    "h": 7
-   }
+   "title": "上游请求速率 / 供应商",
+   "type": "timeseries"
   },
   {
-   "type": "timeseries",
-   "title": "p50 / p95 / p99 \u5ef6\u8fdf",
-   "targets": [
-    {
-     "expr": "histogram_quantile(0.5, sum(rate(janus_request_duration_seconds_bucket[5m])) by (le))",
-     "legendFormat": "p50",
-     "datasource": {
-      "type": "prometheus",
-      "uid": "PBFA97CFB590B2093"
-     }
-    },
-    {
-     "expr": "histogram_quantile(0.95, sum(rate(janus_request_duration_seconds_bucket[5m])) by (le))",
-     "legendFormat": "p95",
-     "datasource": {
-      "type": "prometheus",
-      "uid": "PBFA97CFB590B2093"
-     }
-    },
-    {
-     "expr": "histogram_quantile(0.99, sum(rate(janus_request_duration_seconds_bucket[5m])) by (le))",
-     "legendFormat": "p99",
-     "datasource": {
-      "type": "prometheus",
-      "uid": "PBFA97CFB590B2093"
-     }
-    }
-   ],
    "fieldConfig": {
     "defaults": {
+     "color": {
+      "mode": "palette-classic"
+     },
      "custom": {
+      "axisBorderShow": false,
+      "axisCenteredZero": false,
+      "axisColorMode": "text",
+      "axisLabel": "",
+      "axisPlacement": "auto",
+      "barAlignment": 0,
+      "barWidthFactor": 0.6,
+      "drawStyle": "line",
+      "fillOpacity": 6,
+      "gradientMode": "none",
+      "hideFrom": {
+       "legend": false,
+       "tooltip": false,
+       "viz": false
+      },
+      "insertNulls": false,
+      "lineInterpolation": "linear",
       "lineWidth": 1,
-      "fillOpacity": 6
+      "pointSize": 5,
+      "scaleDistribution": {
+       "type": "linear"
+      },
+      "showPoints": "auto",
+      "spanNulls": false,
+      "stacking": {
+       "group": "A",
+       "mode": "none"
+      },
+      "thresholdsStyle": {
+       "mode": "off"
+      }
+     },
+     "mappings": [],
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "red",
+        "value": 80
+       }
+      ]
      },
      "unit": "s"
     },
     "overrides": []
    },
    "gridPos": {
-    "x": 0,
-    "y": 11,
+    "h": 7,
     "w": 16,
-    "h": 7
-   }
-  },
-  {
-   "type": "timeseries",
-   "title": "\u51b7\u5374\u8def\u7531\u6570",
+    "x": 0,
+    "y": 11
+   },
+   "id": 9,
+   "options": {
+    "legend": {
+     "calcs": [],
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "hideZeros": false,
+     "mode": "single",
+     "sort": "none"
+    }
+   },
+   "pluginVersion": "11.5.1",
    "targets": [
     {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "PBFA97CFB590B2093"
+     },
+     "expr": "histogram_quantile(0.5, sum(rate(janus_request_duration_seconds_bucket[5m])) by (le))",
+     "legendFormat": "p50",
+     "refId": "A"
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "PBFA97CFB590B2093"
+     },
+     "expr": "histogram_quantile(0.95, sum(rate(janus_request_duration_seconds_bucket[5m])) by (le))",
+     "legendFormat": "p95",
+     "refId": "B"
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "PBFA97CFB590B2093"
+     },
+     "expr": "histogram_quantile(0.99, sum(rate(janus_request_duration_seconds_bucket[5m])) by (le))",
+     "legendFormat": "p99",
+     "refId": "C"
+    }
+   ],
+   "title": "p50 / p95 / p99 延迟",
+   "type": "timeseries"
+  },
+  {
+   "fieldConfig": {
+    "defaults": {
+     "color": {
+      "mode": "palette-classic"
+     },
+     "custom": {
+      "axisBorderShow": false,
+      "axisCenteredZero": false,
+      "axisColorMode": "text",
+      "axisLabel": "",
+      "axisPlacement": "auto",
+      "barAlignment": 0,
+      "barWidthFactor": 0.6,
+      "drawStyle": "line",
+      "fillOpacity": 6,
+      "gradientMode": "none",
+      "hideFrom": {
+       "legend": false,
+       "tooltip": false,
+       "viz": false
+      },
+      "insertNulls": false,
+      "lineInterpolation": "linear",
+      "lineWidth": 1,
+      "pointSize": 5,
+      "scaleDistribution": {
+       "type": "linear"
+      },
+      "showPoints": "auto",
+      "spanNulls": false,
+      "stacking": {
+       "group": "A",
+       "mode": "none"
+      },
+      "thresholdsStyle": {
+       "mode": "off"
+      }
+     },
+     "mappings": [],
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "red",
+        "value": 80
+       }
+      ]
+     }
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 8,
+    "x": 16,
+    "y": 11
+   },
+   "id": 10,
+   "options": {
+    "legend": {
+     "calcs": [],
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "hideZeros": false,
+     "mode": "single",
+     "sort": "none"
+    }
+   },
+   "pluginVersion": "11.5.1",
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "PBFA97CFB590B2093"
+     },
      "expr": "sum(janus_lb_routes_cooling)",
      "legendFormat": "cooling",
-     "datasource": {
-      "type": "prometheus",
-      "uid": "PBFA97CFB590B2093"
-     }
+     "refId": "A"
     }
    ],
+   "title": "冷却路由数",
+   "type": "timeseries"
+  },
+  {
    "fieldConfig": {
     "defaults": {
+     "color": {
+      "mode": "palette-classic"
+     },
      "custom": {
+      "axisBorderShow": false,
+      "axisCenteredZero": false,
+      "axisColorMode": "text",
+      "axisLabel": "",
+      "axisPlacement": "auto",
+      "barAlignment": 0,
+      "barWidthFactor": 0.6,
+      "drawStyle": "line",
+      "fillOpacity": 6,
+      "gradientMode": "none",
+      "hideFrom": {
+       "legend": false,
+       "tooltip": false,
+       "viz": false
+      },
+      "insertNulls": false,
+      "lineInterpolation": "linear",
       "lineWidth": 1,
-      "fillOpacity": 6
+      "pointSize": 5,
+      "scaleDistribution": {
+       "type": "linear"
+      },
+      "showPoints": "auto",
+      "spanNulls": false,
+      "stacking": {
+       "group": "A",
+       "mode": "none"
+      },
+      "thresholdsStyle": {
+       "mode": "off"
+      }
+     },
+     "mappings": [],
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "red",
+        "value": 80
+       }
+      ]
      }
     },
     "overrides": []
    },
    "gridPos": {
-    "x": 16,
-    "y": 11,
-    "w": 8,
-    "h": 7
-   }
-  },
-  {
-   "type": "timeseries",
-   "title": "\u8c03\u5ea6\uff1a\u672c\u5730 vs worker",
+    "h": 7,
+    "w": 12,
+    "x": 0,
+    "y": 18
+   },
+   "id": 11,
+   "options": {
+    "legend": {
+     "calcs": [],
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "hideZeros": false,
+     "mode": "single",
+     "sort": "none"
+    }
+   },
+   "pluginVersion": "11.5.1",
    "targets": [
     {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "PBFA97CFB590B2093"
+     },
      "expr": "sum(rate(janus_sched_dispatch_local_total[5m]))",
      "legendFormat": "local",
+     "refId": "A"
+    },
+    {
      "datasource": {
       "type": "prometheus",
       "uid": "PBFA97CFB590B2093"
-     }
-    },
-    {
+     },
      "expr": "sum(rate(janus_sched_dispatch_worker_total[5m]))",
      "legendFormat": "worker",
-     "datasource": {
-      "type": "prometheus",
-      "uid": "PBFA97CFB590B2093"
-     }
+     "refId": "B"
     }
    ],
-   "fieldConfig": {
-    "defaults": {
-     "custom": {
-      "lineWidth": 1,
-      "fillOpacity": 6
-     }
-    },
-    "overrides": []
-   },
-   "gridPos": {
-    "x": 0,
-    "y": 18,
-    "w": 12,
-    "h": 7
-   }
+   "title": "调度：本地 vs worker",
+   "type": "timeseries"
   },
   {
-   "type": "timeseries",
-   "title": "worker RTT (ms)",
-   "targets": [
-    {
-     "expr": "janus_sched_rtt_ms",
-     "legendFormat": "{{node}}",
-     "datasource": {
-      "type": "prometheus",
-      "uid": "PBFA97CFB590B2093"
-     }
-    }
-   ],
    "fieldConfig": {
     "defaults": {
+     "color": {
+      "mode": "palette-classic"
+     },
      "custom": {
+      "axisBorderShow": false,
+      "axisCenteredZero": false,
+      "axisColorMode": "text",
+      "axisLabel": "",
+      "axisPlacement": "auto",
+      "barAlignment": 0,
+      "barWidthFactor": 0.6,
+      "drawStyle": "line",
+      "fillOpacity": 6,
+      "gradientMode": "none",
+      "hideFrom": {
+       "legend": false,
+       "tooltip": false,
+       "viz": false
+      },
+      "insertNulls": false,
+      "lineInterpolation": "linear",
       "lineWidth": 1,
-      "fillOpacity": 6
+      "pointSize": 5,
+      "scaleDistribution": {
+       "type": "linear"
+      },
+      "showPoints": "auto",
+      "spanNulls": false,
+      "stacking": {
+       "group": "A",
+       "mode": "none"
+      },
+      "thresholdsStyle": {
+       "mode": "off"
+      }
+     },
+     "mappings": [],
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "red",
+        "value": 80
+       }
+      ]
      },
      "unit": "ms"
     },
     "overrides": []
    },
    "gridPos": {
-    "x": 12,
-    "y": 18,
+    "h": 7,
     "w": 12,
-    "h": 7
-   }
-  },
-  {
-   "type": "timeseries",
-   "title": "\u7528\u91cf\u5199\u5165\uff1a\u4e22\u5f03 / \u7f13\u51b2",
+    "x": 12,
+    "y": 18
+   },
+   "id": 12,
+   "options": {
+    "legend": {
+     "calcs": [],
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "hideZeros": false,
+     "mode": "single",
+     "sort": "none"
+    }
+   },
+   "pluginVersion": "11.5.1",
    "targets": [
     {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "PBFA97CFB590B2093"
+     },
+     "expr": "janus_sched_rtt_ms",
+     "legendFormat": "{{node}}",
+     "refId": "A"
+    }
+   ],
+   "title": "worker RTT (ms)",
+   "type": "timeseries"
+  },
+  {
+   "fieldConfig": {
+    "defaults": {
+     "color": {
+      "mode": "palette-classic"
+     },
+     "custom": {
+      "axisBorderShow": false,
+      "axisCenteredZero": false,
+      "axisColorMode": "text",
+      "axisLabel": "",
+      "axisPlacement": "auto",
+      "barAlignment": 0,
+      "barWidthFactor": 0.6,
+      "drawStyle": "line",
+      "fillOpacity": 6,
+      "gradientMode": "none",
+      "hideFrom": {
+       "legend": false,
+       "tooltip": false,
+       "viz": false
+      },
+      "insertNulls": false,
+      "lineInterpolation": "linear",
+      "lineWidth": 1,
+      "pointSize": 5,
+      "scaleDistribution": {
+       "type": "linear"
+      },
+      "showPoints": "auto",
+      "spanNulls": false,
+      "stacking": {
+       "group": "A",
+       "mode": "none"
+      },
+      "thresholdsStyle": {
+       "mode": "off"
+      }
+     },
+     "mappings": [],
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "red",
+        "value": 80
+       }
+      ]
+     }
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 12,
+    "x": 0,
+    "y": 25
+   },
+   "id": 13,
+   "options": {
+    "legend": {
+     "calcs": [],
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "hideZeros": false,
+     "mode": "single",
+     "sort": "none"
+    }
+   },
+   "pluginVersion": "11.5.1",
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "PBFA97CFB590B2093"
+     },
      "expr": "sum(rate(janus_usage_writer_dropped_total[5m]))",
      "legendFormat": "dropped/s",
+     "refId": "A"
+    },
+    {
      "datasource": {
       "type": "prometheus",
       "uid": "PBFA97CFB590B2093"
-     }
-    },
-    {
+     },
      "expr": "janus_usage_writer_buffered_rows",
      "legendFormat": "buffered",
-     "datasource": {
-      "type": "prometheus",
-      "uid": "PBFA97CFB590B2093"
-     }
+     "refId": "B"
     }
    ],
+   "title": "用量写入：丢弃 / 缓冲",
+   "type": "timeseries"
+  },
+  {
    "fieldConfig": {
     "defaults": {
+     "color": {
+      "mode": "palette-classic"
+     },
      "custom": {
+      "axisBorderShow": false,
+      "axisCenteredZero": false,
+      "axisColorMode": "text",
+      "axisLabel": "",
+      "axisPlacement": "auto",
+      "barAlignment": 0,
+      "barWidthFactor": 0.6,
+      "drawStyle": "line",
+      "fillOpacity": 6,
+      "gradientMode": "none",
+      "hideFrom": {
+       "legend": false,
+       "tooltip": false,
+       "viz": false
+      },
+      "insertNulls": false,
+      "lineInterpolation": "linear",
       "lineWidth": 1,
-      "fillOpacity": 6
+      "pointSize": 5,
+      "scaleDistribution": {
+       "type": "linear"
+      },
+      "showPoints": "auto",
+      "spanNulls": false,
+      "stacking": {
+       "group": "A",
+       "mode": "none"
+      },
+      "thresholdsStyle": {
+       "mode": "off"
+      }
+     },
+     "mappings": [],
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "red",
+        "value": 80
+       }
+      ]
      }
     },
     "overrides": []
    },
    "gridPos": {
-    "x": 0,
-    "y": 25,
+    "h": 7,
     "w": 12,
-    "h": 7
-   }
-  },
-  {
-   "type": "timeseries",
-   "title": "\u7f13\u5b58 token \u541e\u5410",
+    "x": 12,
+    "y": 25
+   },
+   "id": 14,
+   "options": {
+    "legend": {
+     "calcs": [],
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "hideZeros": false,
+     "mode": "single",
+     "sort": "none"
+    }
+   },
+   "pluginVersion": "11.5.1",
    "targets": [
     {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "PBFA97CFB590B2093"
+     },
      "expr": "sum(rate(janus_requests_total[5m]))",
      "legendFormat": "req/s",
-     "datasource": {
-      "type": "prometheus",
-      "uid": "PBFA97CFB590B2093"
-     }
+     "refId": "A"
     }
    ],
-   "fieldConfig": {
-    "defaults": {
-     "custom": {
-      "lineWidth": 1,
-      "fillOpacity": 6
-     }
-    },
-    "overrides": []
-   },
-   "gridPos": {
-    "x": 12,
-    "y": 25,
-    "w": 12,
-    "h": 7
-   }
+   "title": "缓存 token 吞吐",
+   "type": "timeseries"
   },
   {
-   "type": "stat",
-   "title": "\u5bfc\u51fa\u961f\u5217\u6df1\u5ea6",
-   "targets": [
-    {
-     "expr": "janus_otel_export_queue_depth",
-     "datasource": {
-      "type": "prometheus",
-      "uid": "PBFA97CFB590B2093"
-     },
-     "instant": true
-    }
-   ],
-   "options": {
-    "reduceOptions": {
-     "calcs": [
-      "lastNotNull"
-     ]
-    },
-    "colorMode": "value",
-    "graphMode": "none"
-   },
    "fieldConfig": {
-    "defaults": {},
+    "defaults": {
+     "mappings": [],
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "red",
+        "value": 80
+       }
+      ]
+     }
+    },
     "overrides": []
    },
    "gridPos": {
+    "h": 4,
+    "w": 4,
     "x": 0,
-    "y": 32,
-    "w": 4,
-    "h": 4
-   }
-  },
-  {
-   "type": "stat",
-   "title": "\u5bfc\u51fa\u5931\u8d25\u6279\u6b21",
+    "y": 32
+   },
+   "id": 15,
+   "options": {
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "orientation": "auto",
+    "percentChangeColorMode": "standard",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "showPercentChange": false,
+    "textMode": "auto",
+    "wideLayout": true
+   },
+   "pluginVersion": "11.5.1",
    "targets": [
     {
-     "expr": "sum({__name__=~\"janus_otel_export_(batches|metrics_batches)_total\", result=\"failed\"}) or vector(0)",
      "datasource": {
       "type": "prometheus",
       "uid": "PBFA97CFB590B2093"
      },
-     "instant": true
+     "expr": "janus_otel_export_queue_depth",
+     "instant": true,
+     "refId": "A"
     }
    ],
-   "options": {
-    "reduceOptions": {
-     "calcs": [
-      "lastNotNull"
-     ]
-    },
-    "colorMode": "value",
-    "graphMode": "none"
-   },
-   "fieldConfig": {
-    "defaults": {},
-    "overrides": []
-   },
-   "gridPos": {
-    "x": 4,
-    "y": 32,
-    "w": 4,
-    "h": 4
-   }
+   "title": "导出队列深度",
+   "type": "stat"
   },
   {
-   "type": "stat",
-   "title": "\u961f\u5217\u6ee1\u4e22\u5f03",
-   "targets": [
-    {
-     "expr": "sum(janus_otel_export_spans_total{result=\"dropped_queue_full\"}) or vector(0)",
-     "datasource": {
-      "type": "prometheus",
-      "uid": "PBFA97CFB590B2093"
-     },
-     "instant": true
-    }
-   ],
-   "options": {
-    "reduceOptions": {
-     "calcs": [
-      "lastNotNull"
-     ]
-    },
-    "colorMode": "value",
-    "graphMode": "none"
-   },
-   "fieldConfig": {
-    "defaults": {},
-    "overrides": []
-   },
-   "gridPos": {
-    "x": 8,
-    "y": 32,
-    "w": 4,
-    "h": 4
-   }
-  },
-  {
-   "type": "stat",
-   "title": "\u8ddd\u4e0a\u6b21\u6210\u529f\u5bfc\u51fa",
-   "targets": [
-    {
-     "expr": "janus_otel_export_last_success_age_seconds",
-     "datasource": {
-      "type": "prometheus",
-      "uid": "PBFA97CFB590B2093"
-     },
-     "instant": true
-    }
-   ],
-   "options": {
-    "reduceOptions": {
-     "calcs": [
-      "lastNotNull"
-     ]
-    },
-    "colorMode": "value",
-    "graphMode": "none"
-   },
    "fieldConfig": {
     "defaults": {
+     "mappings": [],
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "red",
+        "value": 80
+       }
+      ]
+     }
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 4,
+    "y": 32
+   },
+   "id": 16,
+   "options": {
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "orientation": "auto",
+    "percentChangeColorMode": "standard",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "showPercentChange": false,
+    "textMode": "auto",
+    "wideLayout": true
+   },
+   "pluginVersion": "11.5.1",
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "PBFA97CFB590B2093"
+     },
+     "expr": "sum(janus_otel_export_batches_total{result=\"failed\"}) or vector(0)",
+     "instant": true,
+     "refId": "A"
+    }
+   ],
+   "title": "导出失败批次",
+   "type": "stat"
+  },
+  {
+   "fieldConfig": {
+    "defaults": {
+     "mappings": [],
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "red",
+        "value": 80
+       }
+      ]
+     }
+    },
+    "overrides": []
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 8,
+    "y": 32
+   },
+   "id": 17,
+   "options": {
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "orientation": "auto",
+    "percentChangeColorMode": "standard",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "showPercentChange": false,
+    "textMode": "auto",
+    "wideLayout": true
+   },
+   "pluginVersion": "11.5.1",
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "PBFA97CFB590B2093"
+     },
+     "expr": "sum(janus_otel_export_spans_total{result=\"dropped_queue_full\"}) or vector(0)",
+     "instant": true,
+     "refId": "A"
+    }
+   ],
+   "title": "队列满丢弃",
+   "type": "stat"
+  },
+  {
+   "fieldConfig": {
+    "defaults": {
+     "mappings": [],
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "red",
+        "value": 80
+       }
+      ]
+     },
      "unit": "s"
     },
     "overrides": []
    },
    "gridPos": {
-    "x": 12,
-    "y": 32,
+    "h": 4,
     "w": 4,
-    "h": 4
-   }
-  },
-  {
-   "type": "stat",
-   "title": "\u5bfc\u51fa\u5f00\u5173",
-   "description": "1 = exporting on; 0 = exporter present but switched off; -1 = the gateway build exposes no janus_otel_export_* family at all (exporter code absent from the release), shown red instead of an ambiguous \"No data\".",
+    "x": 12,
+    "y": 32
+   },
+   "id": 18,
+   "options": {
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "orientation": "auto",
+    "percentChangeColorMode": "standard",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "showPercentChange": false,
+    "textMode": "auto",
+    "wideLayout": true
+   },
+   "pluginVersion": "11.5.1",
    "targets": [
     {
-     "expr": "janus_otel_export_enabled or on() vector(-1)",
      "datasource": {
       "type": "prometheus",
       "uid": "PBFA97CFB590B2093"
      },
-     "instant": true
+     "expr": "janus_otel_export_last_success_age_seconds",
+     "instant": true,
+     "refId": "A"
     }
    ],
-   "options": {
-    "reduceOptions": {
-     "calcs": [
-      "lastNotNull"
-     ]
-    },
-    "colorMode": "value",
-    "graphMode": "none"
-   },
+   "title": "距上次成功导出",
+   "type": "stat"
+  },
+  {
+   "description": "1 = exporting on; 0 = exporter present but switched off; -1 = the gateway build exposes no janus_otel_export_* family at all (exporter code absent from the release), shown red instead of an ambiguous \"No data\".",
    "fieldConfig": {
     "defaults": {
      "mappings": [
       {
-       "type": "value",
        "options": {
         "-1": {
-         "text": "\u5bfc\u51fa\u5668\u7f3a\u5931",
          "color": "red",
-         "index": 0
+         "index": 0,
+         "text": "导出器缺失"
         }
-       }
+       },
+       "type": "value"
       },
       {
-       "type": "value",
        "options": {
         "0": {
-         "text": "\u5df2\u5173\u95ed",
          "color": "orange",
-         "index": 1
+         "index": 1,
+         "text": "已关闭"
         }
-       }
+       },
+       "type": "value"
       },
       {
-       "type": "value",
        "options": {
         "1": {
-         "text": "\u5df2\u5f00\u542f",
          "color": "green",
-         "index": 2
+         "index": 2,
+         "text": "已开启"
         }
-       }
+       },
+       "type": "value"
       }
      ],
      "thresholds": {
@@ -690,48 +1435,247 @@
     "overrides": []
    },
    "gridPos": {
-    "x": 16,
-    "y": 32,
+    "h": 4,
     "w": 4,
-    "h": 4
-   }
-  },
-  {
-   "type": "timeseries",
-   "title": "\u5bfc\u51fa\u541e\u5410 / \u7ed3\u679c",
+    "x": 16,
+    "y": 32
+   },
+   "id": 19,
+   "options": {
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "orientation": "auto",
+    "percentChangeColorMode": "standard",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "showPercentChange": false,
+    "textMode": "auto",
+    "wideLayout": true
+   },
+   "pluginVersion": "11.5.1",
    "targets": [
     {
-     "expr": "sum(rate(janus_otel_export_spans_total{result=\"sent\"}[5m]))",
-     "legendFormat": "sent/s",
      "datasource": {
       "type": "prometheus",
       "uid": "PBFA97CFB590B2093"
-     }
-    },
-    {
-     "expr": "sum(rate(janus_otel_export_spans_total{result=\"failed\"}[5m]))",
-     "legendFormat": "failed/s",
-     "datasource": {
-      "type": "prometheus",
-      "uid": "PBFA97CFB590B2093"
-     }
+     },
+     "expr": "janus_otel_export_enabled or on() vector(-1)",
+     "instant": true,
+     "refId": "A"
     }
    ],
+   "title": "导出开关",
+   "type": "stat"
+  },
+  {
    "fieldConfig": {
     "defaults": {
      "custom": {
-      "lineWidth": 1,
-      "fillOpacity": 6
+      "fillOpacity": 6,
+      "lineWidth": 1
      }
     },
     "overrides": []
    },
    "gridPos": {
-    "x": 0,
-    "y": 36,
+    "h": 7,
     "w": 24,
-    "h": 7
-   }
+    "x": 0,
+    "y": 36
+   },
+   "id": 20,
+   "options": {},
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "PBFA97CFB590B2093"
+     },
+     "expr": "sum(rate(janus_otel_export_spans_total{result=\"sent\"}[5m]))",
+     "legendFormat": "sent/s",
+     "refId": "A"
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "PBFA97CFB590B2093"
+     },
+     "expr": "sum(rate(janus_otel_export_spans_total{result=\"failed\"}[5m]))",
+     "legendFormat": "failed/s",
+     "refId": "B"
+    }
+   ],
+   "title": "导出吞吐 / 结果",
+   "type": "timeseries"
+  },
+  {
+   "type": "stat",
+   "title": "当前构建 (commit)",
+   "description": "janus_build_info{commit} — the gateway image's stamped JANUS_GIT_SHA; compared with main HEAD it tells whether production runs the code you think it does.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "PBFA97CFB590B2093"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "PBFA97CFB590B2093"
+     },
+     "expr": "janus_build_info",
+     "instant": true,
+     "refId": "A"
+    }
+   ],
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": [
+      "/^commit$/"
+     ]
+    },
+    "colorMode": "none",
+    "graphMode": "none",
+    "textMode": "value",
+    "orientation": "auto"
+   },
+   "fieldConfig": {
+    "defaults": {},
+    "overrides": []
+   },
+   "gridPos": {
+    "x": 0,
+    "y": 43,
+    "w": 8,
+    "h": 4
+   },
+   "id": 201
+  },
+  {
+   "type": "stat",
+   "title": "构建时间 (built_at)",
+   "description": "janus_build_info{built_at} — the build instant stamped by the build command; distinguishes two images built from the same commit.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "PBFA97CFB590B2093"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "PBFA97CFB590B2093"
+     },
+     "expr": "janus_build_info",
+     "instant": true,
+     "refId": "A"
+    }
+   ],
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": [
+      "/^built_at$/"
+     ]
+    },
+    "colorMode": "none",
+    "graphMode": "none",
+    "textMode": "value"
+   },
+   "fieldConfig": {
+    "defaults": {},
+    "overrides": []
+   },
+   "gridPos": {
+    "x": 8,
+    "y": 43,
+    "w": 8,
+    "h": 4
+   },
+   "id": 202
+  },
+  {
+   "type": "table",
+   "title": "Fleet 构建 (worker → commit)",
+   "description": "janus_worker_build_info — the sha each pool member reported in its hello; differing commits = a mixed-image fleet mid-roll.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "PBFA97CFB590B2093"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "PBFA97CFB590B2093"
+     },
+     "expr": "janus_worker_build_info",
+     "instant": true,
+     "format": "table",
+     "refId": "A"
+    }
+   ],
+   "transformations": [
+    {
+     "id": "organize",
+     "options": {
+      "excludeByName": {
+       "Time": true,
+       "Value": true,
+       "version": true,
+       "built_at": true,
+       "__name__": true,
+       "instance": true,
+       "job": true,
+       "scrape_role": true,
+       "scrape_source": true
+      },
+      "indexByName": {
+       "node": 0,
+       "commit": 1
+      },
+      "renameByName": {}
+     }
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {},
+    "overrides": []
+   },
+   "options": {
+    "showHeader": true
+   },
+   "gridPos": {
+    "x": 16,
+    "y": 43,
+    "w": 8,
+    "h": 4
+   },
+   "id": 203
   }
- ]
+ ],
+ "preload": false,
+ "refresh": "30s",
+ "schemaVersion": 40,
+ "tags": [],
+ "templating": {
+  "list": []
+ },
+ "time": {
+  "from": "now-6h",
+  "to": "now"
+ },
+ "timepicker": {},
+ "timezone": "browser",
+ "title": "Janus",
+ "uid": "janus-overview",
+ "weekStart": "monday"
 }
