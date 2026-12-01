@@ -1,0 +1,77 @@
+name: ocr-nightly
+
+# The push-time ocr job audits only the push range (before..after), so a
+# commit that lands while that job is broken (bad secrets, wrong LLM
+# protocol — both happened on 2026-11-30) is never reviewed by CI. This
+# job re-audits the last 7 days of main every night and fails on any
+# critical/high finding, closing that gap without re-reviewing history.
+on:
+  schedule:
+    - cron: "0 19 * * *" # 03:00 Asia/Shanghai
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit-recent:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install open-code-review
+        run: npm install -g @alibaba-group/open-code-review
+
+      - name: Configure OCR LLM
+        env:
+          OCR_LLM_URL: ${{ secrets.OCR_LLM_URL }}
+          OCR_LLM_TOKEN: ${{ secrets.OCR_LLM_TOKEN }}
+          OCR_LLM_MODEL: ${{ secrets.OCR_LLM_MODEL }}
+          OCR_USE_ANTHROPIC: ${{ secrets.OCR_USE_ANTHROPIC }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${OCR_LLM_URL:-}" || -z "${OCR_LLM_TOKEN:-}" || -z "${OCR_LLM_MODEL:-}" ]]; then
+            echo "FAIL: OCR_LLM_URL / OCR_LLM_TOKEN / OCR_LLM_MODEL secrets required" >&2
+            exit 1
+          fi
+          ocr config set llm.url "$OCR_LLM_URL"
+          ocr config set llm.auth_token "$OCR_LLM_TOKEN"
+          ocr config set llm.model "$OCR_LLM_MODEL"
+          if [[ "${OCR_USE_ANTHROPIC:-}" == "true" ]]; then
+            ocr config set llm.protocol anthropic
+            ocr config set llm.use_anthropic true
+          else
+            ocr config set llm.protocol openai
+          fi
+          ocr config set language English
+          ocr llm test
+
+      - name: OCR-audit the last 7 days of main (every commit; report all, fail if any)
+        env:
+          JANUS_OCR_REQUIRED: "1"
+          CI: "true"
+        run: |
+          set -uo pipefail
+          mapfile -t commits < <(git rev-list --reverse --since="7 days ago" origin/main)
+          echo "auditing ${#commits[@]} commits"
+          failed=()
+          for sha in "${commits[@]}"; do
+            subject="$(git log -1 --format=%s "$sha" | cut -c1-70)"
+            if ./scripts/verification/ocr_audit_commit.sh "$sha"; then
+              echo "OK   $sha $subject"
+            else
+              echo "FAIL $sha $subject"
+              failed+=("$sha")
+            fi
+          done
+          if (( ${#failed[@]} )); then
+            echo "::error::critical/high OCR findings in: ${failed[*]}"
+            exit 1
+          fi
+          echo "all ${#commits[@]} commits clean"

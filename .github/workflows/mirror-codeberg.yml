@@ -1,0 +1,38 @@
+name: mirror-codeberg
+
+# codeberg.org/cheng/janus is a mirror of GitHub main. Its history was
+# SHA-rewritten once (2026-12-01, force-with-lease after a patch-id
+# comparison), so from now on a plain push must fast-forward; a rejected
+# push means the mirror drifted and must be reconciled by hand, not
+# force-pushed. The mirror is private, so this needs CODEBERG_TOKEN (an
+# access token with write:repository); without it the job only reports.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Push main to codeberg (fast-forward only)
+        env:
+          CODEBERG_TOKEN: ${{ secrets.CODEBERG_TOKEN }}
+          CODEBERG_REPO: cheng/janus
+        run: |
+          set -euo pipefail
+          if [[ -z "${CODEBERG_TOKEN:-}" ]]; then
+            echo "::notice title=mirror skipped::CODEBERG_TOKEN is not set — codeberg/$CODEBERG_REPO is not mirrored from CI"
+            exit 0
+          fi
+          git push "https://token:${CODEBERG_TOKEN}@codeberg.org/${CODEBERG_REPO}.git" "HEAD:refs/heads/main"
+          remote="$(git ls-remote "https://token:${CODEBERG_TOKEN}@codeberg.org/${CODEBERG_REPO}.git" refs/heads/main | cut -f1)"
+          [[ "$remote" == "$(git rev-parse HEAD)" ]] || { echo "::error::mirror head $remote != $(git rev-parse HEAD)"; exit 1; }
+          echo "codeberg main == github main ($remote)"

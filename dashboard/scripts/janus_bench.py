@@ -880,10 +880,58 @@ def run_round():
     )
 
 
+def catalog_ids():
+    """The ids /v1/models currently serves, or None when unreachable."""
+    u = urllib.parse.urlparse(URL)
+    try:
+        ctx = ssl.create_default_context()
+        conn = (
+            http.client.HTTPSConnection(u.hostname, u.port or 443, timeout=15, context=ctx)
+            if u.scheme != "http"
+            else http.client.HTTPConnection(u.hostname, u.port or 80, timeout=15)
+        )
+        conn.request("GET", "/v1/models", headers={"Authorization": "Bearer " + KEY})
+        resp = conn.getresponse()
+        body = resp.read()
+        conn.close()
+        if resp.status != 200:
+            return None
+        return {m.get("id") for m in json.loads(body).get("data", []) if m.get("id")}
+    except Exception:  # the probe must not die on a catalog hiccup
+        return None
+
+
+def validate_models():
+    """Drop model names the catalog no longer serves.
+
+    A stale JANUS_BENCH_MODELS turns every round into a stream of
+    `no_route` 404s against production — 24 of 32 calls per round in the
+    2026-11-21..12-01 case — which then reads as a broken gateway in the
+    error dashboards. Unknown names are removed once, loudly, naming the
+    env var to fix; an unreachable catalog leaves the list untouched.
+    """
+    global MODELS
+    ids = catalog_ids()
+    if ids is None:
+        _log("BENCH-CONFIG", "catalog /v1/models unreachable — keeping the configured model list")
+        return
+    stale = [m for m in MODELS if m not in ids]
+    if stale:
+        MODELS = [m for m in MODELS if m in ids]
+        _log(
+            "BENCH-CONFIG",
+            f"stale model names dropped (fix JANUS_BENCH_MODELS in bench.env): {','.join(stale)}",
+        )
+    if not MODELS:
+        _log("BENCH", "every configured model is gone from the catalog — refusing to start")
+        sys.exit(1)
+
+
 def main():
     if not KEY:
         _log("BENCH", "JANUS_BENCH_KEY not set — refusing to start")
         sys.exit(1)
+    validate_models()
     global _stop
 
     def _sig(_s, _f):

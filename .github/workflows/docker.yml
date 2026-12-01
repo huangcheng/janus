@@ -3,6 +3,11 @@ name: docker
 on:
   push:
     branches: [main]
+    # The image is the gateway only; a dashboard/docs/CI-only push has
+    # nothing to rebuild (each build is a ~10 min multi-arch job).
+    paths:
+      - "gateway/**"
+      - ".github/workflows/docker.yml"
     tags: ['v*']
   workflow_dispatch:
 
