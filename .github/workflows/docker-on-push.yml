@@ -1,0 +1,20 @@
+name: docker (main pushes touching the gateway)
+
+# The image is the gateway only; a dashboard/docs/CI-only push has nothing
+# to rebuild (each build is a ~10 min multi-arch job). Tag pushes go
+# straight to docker.yml.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "gateway/**"
+      - ".github/workflows/docker.yml"
+      - ".github/workflows/docker-on-push.yml"
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-push:
+    uses: ./.github/workflows/docker.yml

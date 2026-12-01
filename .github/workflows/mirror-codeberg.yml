@@ -17,10 +17,14 @@ permissions:
 jobs:
   mirror:
     runs-on: ubuntu-latest
+    # workflow_dispatch can start from any branch; only main is the mirror
+    # source — a feature branch's HEAD must never land on codeberg main.
+    if: github.ref == 'refs/heads/main' || github.event_name == 'push'
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: main
 
       - name: Push main to codeberg (fast-forward only)
         env:

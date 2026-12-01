@@ -912,8 +912,14 @@ def validate_models():
     """
     global MODELS
     ids = catalog_ids()
-    if ids is None:
-        _log("BENCH-CONFIG", "catalog /v1/models unreachable — keeping the configured model list")
+    # An unreachable catalog AND an empty one both leave the list alone:
+    # an empty /v1/models is far more likely a gateway fault than a real
+    # catalog, and must not be read as "every model is stale".
+    if not ids:
+        _log(
+            "BENCH-CONFIG",
+            f"catalog /v1/models returned {len(ids or [])} models — keeping the configured model list",
+        )
         return
     stale = [m for m in MODELS if m not in ids]
     if stale:
