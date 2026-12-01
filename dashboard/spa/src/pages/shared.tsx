@@ -29,7 +29,7 @@ export type Provider = {
   region_tag?: string | null
 }
 export type Model = { id: number; name: string; enabled: boolean; routes: Route[] }
-export type Route = { model_id: number; provider_id: number; provider_name: string | null; upstream_model_id: string | null; weight: number; priority: number; enabled: boolean }
+export type Route = { model_id: number; provider_id: number; provider_name: string | null; upstream_model_id: string | null; weight: number; priority: number; enabled: boolean; video_input?: boolean }
 export type AgentKey = {
   id: number
   prefix: string

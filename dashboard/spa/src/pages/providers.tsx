@@ -113,6 +113,16 @@ export function Providers() {
   const [modalityCfg, setModalityCfg] = useState<Record<string, boolean> | null>(null)
   const [toolsTranslate, setToolsTranslate] = useState<boolean | null>(null)
   const [responsesTranslate, setResponsesTranslate] = useState<boolean | null>(null)
+  // Files relay knobs (v0.4): the `files` settings key — the Files API
+  // switch plus the video relay ceilings. Loaded with the other knobs so
+  // a failed read surfaces instead of rendering as "off".
+  const [filesCfg, setFilesCfg] = useState<{
+    enabled: boolean
+    retention_days: number
+    video_max_bytes: number
+    video_url_ttl_s: number
+  } | null>(null)
+  const [filesOpen, setFilesOpen] = useState(false)
 
   // Settings knobs are read separately so a failed read can be surfaced:
   // otherwise the buttons just render disabled and look like "knob off".
@@ -120,15 +130,21 @@ export function Providers() {
 
   const loadKnobs = () => {
     setKnobsError("")
-    Promise.allSettled([api("/settings/modality"), api("/settings/translate")]).then(([m, t]) => {
+    Promise.allSettled([
+      api("/settings/modality"),
+      api("/settings/translate"),
+      api("/settings/files"),
+    ]).then(([m, t, f]) => {
       if (m.status === "fulfilled") setModalityCfg(m.value.config)
       if (t.status === "fulfilled") {
         setToolsTranslate(!!t.value.config.tools)
         setResponsesTranslate(!!t.value.config.responses)
       }
+      if (f.status === "fulfilled") setFilesCfg(f.value.config)
       const failed = [
         m.status === "rejected" ? `modality: ${m.reason?.message ?? m.reason}` : "",
         t.status === "rejected" ? `translate: ${t.reason?.message ?? t.reason}` : "",
+        f.status === "rejected" ? `files: ${f.reason?.message ?? f.reason}` : "",
       ].filter(Boolean)
       if (failed.length > 0) setKnobsError(`Settings knobs unavailable — ${failed.join("; ")}`)
     })
@@ -170,6 +186,28 @@ export function Providers() {
         setModalityCfg((prev) => (prev ? { ...prev, [m]: !next[m] } : prev))
         toast.error(e.message)
       })
+  }
+
+  const toggleFiles = () => {
+    if (!filesCfg) return
+    const next = !filesCfg.enabled
+    setFilesCfg({ ...filesCfg, enabled: next })
+    api("/settings/files", { method: "PUT", body: { enabled: next } })
+      .then(() => toast.success(`Files API ${next ? "enabled" : "disabled"} — gateways reload within seconds`))
+      .catch((e: any) => {
+        setFilesCfg((prev) => (prev ? { ...prev, enabled: !next } : prev))
+        toast.error(e.message)
+      })
+  }
+
+  const saveFilesNumbers = (patch: { retention_days: number; video_max_bytes: number; video_url_ttl_s: number }) => {
+    api("/settings/files", { method: "PUT", body: patch })
+      .then((r) => {
+        setFilesCfg(r.config)
+        setFilesOpen(false)
+        toast.success("Files relay settings saved — gateways reload within seconds")
+      })
+      .catch((e: any) => toast.error(e.message))
   }
   const [weightEdit, setWeightEdit] = useState<{ id: number; value: string } | null>(null)
   // Entitlement matrix (spec 2026-10-05 Part A): per-provider badge data,
@@ -439,6 +477,25 @@ export function Providers() {
               {m}
             </Button>
           ))}
+          <Button
+            variant={filesCfg?.enabled ? "secondary" : "outline"}
+            size="xs"
+            disabled={!filesCfg}
+            aria-pressed={filesCfg?.enabled === true}
+            title="Gateway-owned Files API /v1/files — uploads, inline file references, and the video relay (settings knob, default off)"
+            onClick={toggleFiles}
+          >
+            <span className={`size-1.5 rounded-full ${filesCfg?.enabled ? "bg-success" : "bg-muted-foreground/40"}`} />
+            files
+          </Button>
+          {filesCfg && (
+            <FilesRelayDialog
+              cfg={filesCfg}
+              open={filesOpen}
+              onOpenChange={setFilesOpen}
+              onSave={saveFilesNumbers}
+            />
+          )}
         </div>
         <CardContent className="min-h-0 px-0">
           {!loaded && !error ? (
@@ -2288,5 +2345,91 @@ function ModelPricesCard() {
         </div>
       </CardContent>
     </Card>
+  )
+}
+
+/** Files relay knobs (v0.4). The `files` switch is the toggle button
+ *  beside the modality knobs; this dialog edits the three numbers that
+ *  shape it: retention, the per-video upload ceiling and the signed-URL
+ *  lifetime. Every field is the operator's — no value is hard-wired in the
+ *  UI, and the gateway clamps the ceilings at read time, so a too-large
+ *  number degrades rather than breaks. */
+export type FilesCfg = {
+  enabled: boolean
+  retention_days: number
+  video_max_bytes: number
+  video_url_ttl_s: number
+}
+
+function FilesRelayDialog({
+  cfg,
+  open,
+  onOpenChange,
+  onSave,
+}: {
+  cfg: FilesCfg
+  open: boolean
+  onOpenChange: (v: boolean) => void
+  onSave: (patch: { retention_days: number; video_max_bytes: number; video_url_ttl_s: number }) => void
+}) {
+  const [retention, setRetention] = useState(String(cfg.retention_days))
+  const [videoMiB, setVideoMiB] = useState(String(Math.round(cfg.video_max_bytes / (1024 * 1024))))
+  const [ttl, setTtl] = useState(String(cfg.video_url_ttl_s))
+  useEffect(() => {
+    setRetention(String(cfg.retention_days))
+    setVideoMiB(String(Math.round(cfg.video_max_bytes / (1024 * 1024))))
+    setTtl(String(cfg.video_url_ttl_s))
+  }, [cfg, open])
+  const num = (raw: string, lo: number) => {
+    const n = Math.floor(Number(raw))
+    return raw.trim() !== "" && Number.isFinite(n) && n >= lo ? n : null
+  }
+  const retentionN = num(retention, 0)
+  const videoN = num(videoMiB, 1)
+  const ttlN = num(ttl, 1)
+  const valid = retentionN !== null && videoN !== null && ttlN !== null
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <Button
+        size="xs"
+        variant="outline"
+        aria-label="Files relay settings"
+        title="Files relay: retention, video upload ceiling and signed-URL lifetime"
+        onClick={() => onOpenChange(true)}
+      >
+        video-relay
+      </Button>
+      <DialogContent className="sm:max-w-md">
+        <div className="font-semibold text-sm">Files relay</div>
+        <FieldGroup>
+          <Field>
+            <FieldLabel htmlFor="files-retention">Retention (days)</FieldLabel>
+            <Input id="files-retention" type="number" min={0} value={retention} onChange={(e) => setRetention(e.target.value)} />
+            <FieldDescription>0 keeps uploaded files until their owner deletes them.</FieldDescription>
+          </Field>
+          <Field>
+            <FieldLabel htmlFor="files-video-max">Video upload ceiling (MiB)</FieldLabel>
+            <Input id="files-video-max" type="number" min={1} max={200} value={videoMiB} onChange={(e) => setVideoMiB(e.target.value)} />
+            <FieldDescription>Per-file limit for purpose=video uploads; the gateway caps it at its 200 MiB body ceiling.</FieldDescription>
+          </Field>
+          <Field>
+            <FieldLabel htmlFor="files-video-ttl">Signed URL lifetime (seconds)</FieldLabel>
+            <Input id="files-video-ttl" type="number" min={1} value={ttl} onChange={(e) => setTtl(e.target.value)} />
+            <FieldDescription>How long a video's public content URL stays fetchable; never longer than retention. Providers fetch the video from this URL.</FieldDescription>
+          </Field>
+        </FieldGroup>
+        <DialogFooter>
+          <Button variant="outline" onClick={() => onOpenChange(false)}>
+            Cancel
+          </Button>
+          <Button
+            disabled={!valid}
+            onClick={() => onSave({ retention_days: retentionN!, video_max_bytes: videoN! * 1024 * 1024, video_url_ttl_s: ttlN! })}
+          >
+            Save
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }

@@ -189,6 +189,23 @@ function RetiredBadge() {
   )
 }
 
+/** Per-BINDING video-input flag (v0.4). Unlike the model-level capability
+ *  flags, video is a property of the leg: the chat `video_url` part is
+ *  passed through byte-identical, so whether a request can be served
+ *  depends on the provider behind THIS binding. Video-carrying requests are
+ *  routed only to flagged legs; a name with no flagged leg answers 400
+ *  video_input_unavailable. The badge is what lets an operator see at a
+ *  glance which legs of a combined model can take video. */
+function VideoBadge() {
+  return (
+    <Tooltip content="Video input: this binding accepts the chat `video_url` part (the provider fetches the video from a URL — upload it first with purpose=video and use the signed url). Video-carrying requests are routed only to flagged bindings.">
+      <Badge variant="success" className="cursor-help text-[11px]">
+        video
+      </Badge>
+    </Tooltip>
+  )
+}
+
 /** One binding row. showName=true renders the public-name cell (single-
  *  binding models); showName=false renders an indented child under its
  *  group header. All per-binding controls live here. */
@@ -232,8 +249,11 @@ function BindingRowView({
       )}
       <TableCell className="max-w-64">
         <div className="flex min-w-0 flex-col gap-0.5">
-          <span className="truncate text-[13px]">
-            {r.route.provider_name ?? r.route.provider_id}
+          <span className="flex min-w-0 items-center gap-1.5">
+            <span className="truncate text-[13px]">
+              {r.route.provider_name ?? r.route.provider_id}
+            </span>
+            {r.route.video_input === true && <VideoBadge />}
           </span>
           {upstreamLabel(r.route.upstream_model_id, r.model.name) !==
             (r.route.provider_name ?? r.route.provider_id) && (
@@ -351,26 +371,36 @@ export function RouterPage() {
   const unbound = useMemo(() => models.filter((m) => m.routes.length === 0), [models])
 
   const [rowFilter, setRowFilter] = useState("")
+  // "Video input only": bindings whose leg is flagged video_input. The
+  // question this answers is "which legs can take a video_url right now",
+  // so it filters the binding rows, not the model names.
+  const [videoOnly, setVideoOnly] = useState(false)
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(20)
   const needle = rowFilter.trim().toLowerCase()
   const fRows = useMemo(
     () =>
-      needle
-        ? rows.filter(
-            (r) =>
-              r.model.name.toLowerCase().includes(needle) ||
-              (r.route.provider_name ?? String(r.route.provider_id)).toLowerCase().includes(needle) ||
-              upstreamLabel(r.route.upstream_model_id, r.model.name)
-                .toLowerCase()
-                .includes(needle),
-          )
-        : rows,
-    [rows, needle],
+      rows
+        .filter((r) => !videoOnly || r.route.video_input === true)
+        .filter(
+          (r) =>
+            !needle ||
+            r.model.name.toLowerCase().includes(needle) ||
+            (r.route.provider_name ?? String(r.route.provider_id)).toLowerCase().includes(needle) ||
+            upstreamLabel(r.route.upstream_model_id, r.model.name)
+              .toLowerCase()
+              .includes(needle),
+        ),
+    [rows, needle, videoOnly],
   )
   const fUnbound = useMemo(
-    () => (needle ? unbound.filter((m) => m.name.toLowerCase().includes(needle)) : unbound),
-    [unbound, needle],
+    () =>
+      videoOnly
+        ? []
+        : needle
+          ? unbound.filter((m) => m.name.toLowerCase().includes(needle))
+          : unbound,
+    [unbound, needle, videoOnly],
   )
   // Group rows by public model (fRows is already in model order). Groups
   // and unbound names are the pagination units, so one model's bindings
@@ -520,6 +550,17 @@ export function RouterPage() {
                 onChange={(e) => setRowFilter(e.target.value)}
               />
             </div>
+            <label className="flex cursor-pointer items-center gap-1.5 text-xs whitespace-nowrap">
+              <Checkbox
+                aria-label="Show only video-capable bindings"
+                checked={videoOnly}
+                onCheckedChange={(v) => {
+                  setVideoOnly(v === true)
+                  setPage(1)
+                }}
+              />
+              Video input
+            </label>
             <Button size="sm" onClick={() => setBindOpen(true)}>
               <Plus />
               Bind listing
@@ -841,11 +882,11 @@ export function RouterPage() {
         <TuneDialog
           row={tune}
           onClose={() => setTune(null)}
-          onSave={async (weight, priority, caps, limits) => {
+          onSave={async (weight, priority, caps, limits, videoInput) => {
             await act(async () => {
               await api(`/models/${tune.route.model_id}/routes/${tune.route.provider_id}/rebalance`, {
                 method: "POST",
-                body: { weight, priority },
+                body: { weight, priority, ...(videoInput !== null ? { video_input: videoInput } : {}) },
               })
               if (caps) {
                 await api("/settings/model-capabilities", {
@@ -872,7 +913,7 @@ export function RouterPage() {
           models={models}
           listings={listings}
           onClose={() => setBindOpen(false)}
-          onDone={async (publicName, listing, caps, limits) => {
+          onDone={async (publicName, listing, caps, limits, videoInput) => {
             await act(async () => {
               let model = models.find((m) => m.name === publicName)
               if (!model) {
@@ -889,6 +930,7 @@ export function RouterPage() {
                   upstream_model_id: listing.listing.name,
                   weight: 1,
                   priority: 0,
+                  video_input: videoInput,
                 },
               })
               // Bind-time entitlement validation (spec A.5): a partial
@@ -933,10 +975,14 @@ function TuneDialog({
     priority: number,
     caps: Record<string, boolean> | null,
     limits: ModelLimits | null,
+    videoInput: boolean | null,
   ) => void
 }) {
   const [weight, setWeight] = useState(row.route.weight)
   const [priority, setPriority] = useState(row.route.priority)
+  // Per-binding video flag (v0.4): saved through the binding's own
+  // rebalance endpoint, not the model-level capability map.
+  const [videoInput, setVideoInput] = useState(row.route.video_input === true)
   const [caps, setCaps] = useState<Record<string, boolean>>({})
   const [capsLoaded, setCapsLoaded] = useState<Record<string, boolean>>({})
   const [limits, setLimits] = useState<ModelLimits>({})
@@ -1027,8 +1073,26 @@ function TuneDialog({
             </div>
             <FieldDescription>
               Flags apply to <span className="font-mono">{row.model.name}</span> (the public
-              name the janus-auto walk routes by), not to this one binding. Only{" "}
-              <span className="font-medium">Vision</span> gates routing today.
+              name the janus-auto walk routes by), not to this one binding.{" "}
+              <span className="font-medium">Vision</span> gates janus-auto routing; video input
+              is a per-binding switch below.
+            </FieldDescription>
+          </Field>
+          <Field>
+            <FieldLabel htmlFor="tune-video">Video input</FieldLabel>
+            <label className="flex items-center gap-1.5 text-xs">
+              <Checkbox
+                id="tune-video"
+                checked={videoInput}
+                onCheckedChange={(v) => setVideoInput(v === true)}
+              />
+              This binding accepts the chat <span className="font-mono">video_url</span> part
+            </label>
+            <FieldDescription>
+              Per binding: flag only legs whose provider takes video (stepfun, dashscope
+              compatible mode…). Video-carrying requests are routed only to flagged legs; when
+              no enabled leg is flagged the name answers 400 video_input_unavailable. Upload the
+              file first (<span className="font-mono">purpose=video</span>) and pass the signed url.
             </FieldDescription>
           </Field>
           <Field>
@@ -1048,7 +1112,13 @@ function TuneDialog({
           <Button
             disabled={weight < 1}
             onClick={() =>
-              onSave(weight, priority, capsDirty ? caps : null, limitsDirty ? limits : null)
+              onSave(
+                weight,
+                priority,
+                capsDirty ? caps : null,
+                limitsDirty ? limits : null,
+                videoInput !== (row.route.video_input === true) ? videoInput : null,
+              )
             }
           >
             Save
@@ -1073,10 +1143,13 @@ function BindModal({
     listing: { provider: Provider; listing: ProviderModel },
     caps: Record<string, boolean> | null,
     limits: ModelLimits | null,
+    videoInput: boolean,
   ) => void
 }) {
   const [publicName, setPublicName] = useState("")
   const [picked, setPicked] = useState<string | null>(null)
+  // Per-binding video flag (v0.4): rides the bind POST as video_input.
+  const [videoInput, setVideoInput] = useState(false)
   // Capability flags live on the public name (the janus-auto walk routes
   // by name). Loaded once for the whole override map; edited flags are
   // merged per name by PUT /api/settings/model-capabilities.
@@ -1183,11 +1256,27 @@ function BindModal({
                 ))}
               </div>
               <FieldDescription>
-                Only <span className="font-medium">Vision</span> gates routing today (janus-auto
-                image requests). The rest are recorded for future capability-aware routing.
+                Only <span className="font-medium">Vision</span> gates janus-auto routing (image
+                requests). Video input is a per-binding switch below; the rest are recorded for
+                future capability-aware routing.
               </FieldDescription>
             </Field>
           )}
+          <Field>
+            <FieldLabel htmlFor="bind-video">Video input</FieldLabel>
+            <label className="flex items-center gap-1.5 text-xs">
+              <Checkbox
+                id="bind-video"
+                checked={videoInput}
+                onCheckedChange={(v) => setVideoInput(v === true)}
+              />
+              This binding accepts the chat <span className="font-mono">video_url</span> part
+            </label>
+            <FieldDescription>
+              Flag only if the provider behind this binding takes video (stepfun, dashscope
+              compatible mode…). Video-carrying requests are routed only to flagged legs.
+            </FieldDescription>
+          </Field>
           {name && (
             <Field>
               <FieldLabel>Token limits (curated)</FieldLabel>
@@ -1207,7 +1296,13 @@ function BindModal({
             disabled={!publicName.trim() || !choice}
             onClick={() =>
               choice &&
-              onDone(publicName.trim(), choice, capsDirty ? caps : null, limitsDirty ? limits : null)
+              onDone(
+                publicName.trim(),
+                choice,
+                capsDirty ? caps : null,
+                limitsDirty ? limits : null,
+                videoInput,
+              )
             }
           >
             <Plus />

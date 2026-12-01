@@ -40,6 +40,15 @@ def _parse_weight(value) -> int:
     return value
 
 
+def _parse_flag(value, name: str) -> bool:
+    """A capability flag (v0.4: `video_input`). JSON booleans only — the
+    gateway column is SMALLINT 0/1 and the API never accepts 0/1 ints or
+    "true" strings for it, so a typo cannot silently flag a leg."""
+    if not isinstance(value, bool):
+        raise _err(400, "invalid", f"{name} must be a boolean")
+    return value
+
+
 def _parse_priority(value) -> int:
     if (
         isinstance(value, bool)
@@ -59,7 +68,7 @@ async def list_models(user: dict = Depends(require_auth)):
     models = await database.fetch("SELECT id, name, enabled FROM models ORDER BY id")
     routes = await database.fetch(
         "SELECT mr.model_id, mr.provider_id, mr.upstream_model_id, mr.weight, "
-        "mr.priority, mr.enabled, p.name AS provider_name "
+        "mr.priority, mr.enabled, mr.video_input, p.name AS provider_name "
         "FROM model_routes mr LEFT JOIN providers p ON p.id = mr.provider_id "
         "ORDER BY mr.model_id, mr.priority, mr.provider_id"
     )
@@ -67,6 +76,10 @@ async def list_models(user: dict = Depends(require_auth)):
     for r in routes:
         rr = dict(r)
         rr["enabled"] = bool(rr["enabled"])
+        # Per-binding video capability (v0.4): the gateway keeps only
+        # flagged legs for a video-carrying request, so the Router must
+        # show the flag per leg, not per public name.
+        rr["video_input"] = bool(rr.get("video_input"))
         routes_by_model.setdefault(rr["model_id"], []).append(rr)
 
     return {
@@ -190,6 +203,7 @@ async def add_route(model_id: int, request: Request, user: dict = Depends(requir
     upstream = body.get("upstream_model_id") or None
     weight = _parse_weight(body.get("weight", 1))
     priority = _parse_priority(body.get("priority", 0))
+    video_input = _parse_flag(body.get("video_input", False), "video_input")
 
     if isinstance(provider_id, bool) or not isinstance(provider_id, int) or provider_id < 1:
         raise _err(400, "invalid", "provider_id required")
@@ -224,16 +238,18 @@ async def add_route(model_id: int, request: Request, user: dict = Depends(requir
         # disabled) binding must apply the requested weight/priority and
         # re-enable it instead of silently reporting success for a no-op.
         await tx.execute(
-            "INSERT INTO model_routes (model_id, provider_id, upstream_model_id, weight, priority, enabled) "
-            "VALUES ($1, $2, $3, $4, $5, 1) "
+            "INSERT INTO model_routes (model_id, provider_id, upstream_model_id, weight, priority, enabled, video_input) "
+            "VALUES ($1, $2, $3, $4, $5, 1, $6) "
             "ON CONFLICT (model_id, provider_id) DO UPDATE SET "
             "upstream_model_id = EXCLUDED.upstream_model_id, "
-            "weight = EXCLUDED.weight, priority = EXCLUDED.priority, enabled = 1",
+            "weight = EXCLUDED.weight, priority = EXCLUDED.priority, enabled = 1, "
+            "video_input = EXCLUDED.video_input",
             model_id,
             provider_id,
             upstream,
             weight,
             priority,
+            int(video_input),
         )
         # D2: binding a model the cascade retired revives it (row enabled +
         # tier membership back) — this is the "re-add the provider, then
@@ -302,7 +318,7 @@ async def delete_route(model_id: int, provider_id: int, user: dict = Depends(req
 async def rebalance_route(
     model_id: int, provider_id: int, request: Request, user: dict = Depends(require_auth)
 ):
-    """Persist weight/priority for a binding and bump catalog generation."""
+    """Persist weight/priority/video_input for a binding and bump catalog generation."""
     body = await request.json()
     sets = []
     args = []
@@ -312,8 +328,11 @@ async def rebalance_route(
     if "priority" in body:
         args.append(_parse_priority(body["priority"]))
         sets.append(f"priority = ${len(args)}")
+    if "video_input" in body:
+        args.append(int(_parse_flag(body["video_input"], "video_input")))
+        sets.append(f"video_input = ${len(args)}")
     if not sets:
-        raise _err(400, "invalid", "weight or priority required")
+        raise _err(400, "invalid", "weight, priority or video_input required")
     args.extend([model_id, provider_id])
     sql = (
         f"UPDATE model_routes SET {', '.join(sets)} "

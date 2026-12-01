@@ -1451,6 +1451,75 @@ async def put_modality(request: Request, user: dict = Depends(require_auth)):
 
 
 # ---------------------------------------------------------------------------
+# Files API knobs (settings key `files`, read by janus_files/janus_files_video
+# through persistent_term): `enabled`, `retention_days`, and the v0.4 video
+# relay ceilings `video_max_bytes` / `video_url_ttl_s`. The gateway clamps
+# both at read time (bytes by the handler's body ceiling, ttl by retention),
+# so an out-of-range value here degrades, never breaks.
+_FILES_DEFAULTS = {"enabled": False, "retention_days": 0}
+_FILES_VIDEO_MAX_BYTES_DEFAULT = 200 * 1024 * 1024
+_FILES_VIDEO_TTL_DEFAULT = 3600
+
+
+@router.get("/files")
+async def get_files_settings(user: dict = Depends(require_auth)):
+    row = await database.fetchrow("SELECT value FROM settings WHERE key = 'files'")
+    stored = _parse_stored_json(row["value"], "files") if row else None
+    cfg = dict(_FILES_DEFAULTS)
+    if isinstance(stored, dict):
+        if isinstance(stored.get("enabled"), bool):
+            cfg["enabled"] = stored["enabled"]
+        v = stored.get("retention_days")
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            cfg["retention_days"] = v
+        for k, d in (
+            ("video_max_bytes", _FILES_VIDEO_MAX_BYTES_DEFAULT),
+            ("video_url_ttl_s", _FILES_VIDEO_TTL_DEFAULT),
+        ):
+            v = stored.get(k)
+            cfg[k] = v if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 else d
+    return {"source": "db" if stored is not None else "default", "config": cfg}
+
+
+@router.put("/files")
+async def put_files_settings(request: Request, user: dict = Depends(require_auth)):
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise _err(400, "invalid", "body must be an object")
+    unknown = set(body) - {"enabled", "retention_days", "video_max_bytes", "video_url_ttl_s"}
+    if unknown:
+        raise _err(400, "invalid", f"unknown files settings: {sorted(unknown)}")
+    if "enabled" in body and not isinstance(body["enabled"], bool):
+        raise _err(400, "invalid", "enabled must be a boolean")
+    for k in ("retention_days", "video_max_bytes", "video_url_ttl_s"):
+        if k in body:
+            v = body[k]
+            lo = 0 if k == "retention_days" else 1
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or v < lo:
+                raise _err(400, "invalid", f"{k} must be a number >= {lo}")
+            body[k] = int(v)
+    if body.get("video_max_bytes", 0) > _FILES_VIDEO_MAX_BYTES_DEFAULT:
+        raise _err(
+            400,
+            "invalid",
+            f"video_max_bytes cannot exceed the gateway's "
+            f"{_FILES_VIDEO_MAX_BYTES_DEFAULT // (1024 * 1024)} MiB body ceiling",
+        )
+    async with database.transaction() as tx:
+        row = await tx.fetchrow("SELECT value FROM settings WHERE key = 'files' FOR UPDATE")
+        current = _parse_stored_json(row["value"], "files") if row else None
+        cfg = {**_FILES_DEFAULTS, **(current if isinstance(current, dict) else {}), **body}
+        await tx.execute(
+            "INSERT INTO settings (key, value) VALUES ('files', $1) "
+            "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+            json.dumps(cfg),
+        )
+        gen = await database.bump_generation(tx)
+    audit.log("settings.files", "files", f"gen={gen} {body}")
+    return {"config": cfg, "generation": gen}
+
+
+# ---------------------------------------------------------------------------
 # v2.2 Part B: the egress-token-policy knob (settings key
 # `dash.egress_policy`, JSON {"enabled": bool}). DASHBOARD-ONLY — the
 # gateways never consume it, so no generation bump. Env
