@@ -124,8 +124,14 @@ jobs:
           ocr config set llm.url "$OCR_LLM_URL"
           ocr config set llm.auth_token "$OCR_LLM_TOKEN"
           ocr config set llm.model "$OCR_LLM_MODEL"
+          # A fresh install defaults llm.protocol to anthropic and POSTs
+          # {url}/messages; an OpenAI-compatible endpoint (DashScope
+          # compatible-mode, vLLM, an OTel-style proxy) needs chat/completions.
           if [[ "${OCR_USE_ANTHROPIC:-}" == "true" ]]; then
+            ocr config set llm.protocol anthropic
             ocr config set llm.use_anthropic true
+          else
+            ocr config set llm.protocol openai
           fi
           ocr config set language English
           ocr llm test
