@@ -82,8 +82,14 @@ class H(BaseHTTPRequestHandler):
                 "input": body.get("input"),
                 "store": body.get("store"),
                 "stream": body.get("stream"),
-                "auth": (auth.split(" ")[0] + " *" + str(len(auth)))
-                    if auth else "ABSENT",
+                # Shape only, never the value: scheme + length when the header
+                # carries a scheme, all-masked for a bare token (no space —
+                # `"x".split(" ")[0]` would echo the whole credential).
+                "auth": (
+                    (auth.split(" ", 1)[0] + " *" + str(len(auth)))
+                    if " " in auth
+                    else ("*" * len(auth) if auth else "ABSENT")
+                ),
                 # Test fixtures, not secrets (they are printed in this
                 # file's seed): the B5 key-order assertion needs to tell
                 # key A from key B, which the masked shape cannot.
