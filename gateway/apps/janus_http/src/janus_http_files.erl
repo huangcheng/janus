@@ -342,8 +342,11 @@ public_base(Req) ->
                     <<"https">> ->
                         {<<"https">>, forwarded_port_suffix(Req, <<"443">>)};
                     _ ->
-                        %% cowboy 2.x answers the ATOM http | https here.
-                        S = atom_to_binary(cowboy_req:scheme(Req), utf8),
+                        %% cowboy_req:scheme/1 is a binary in Cowboy 2.x
+                        %% (the req map's `scheme` field); an atom only
+                        %% in older releases — accept both rather than
+                        %%  crash the upload answer on a badarg.
+                        S = scheme_bin(cowboy_req:scheme(Req)),
                         P = cowboy_req:port(Req),
                         Default = case S of <<"http">> -> 80; _ -> 443 end,
                         case P =:= Default of
@@ -353,6 +356,9 @@ public_base(Req) ->
                 end,
             <<Scheme/binary, "://", (cowboy_req:host(Req))/binary, PortSuffix/binary>>
     end.
+
+scheme_bin(S) when is_binary(S) -> S;
+scheme_bin(S) when is_atom(S) -> atom_to_binary(S, utf8).
 
 forwarded_port_suffix(Req, DefaultPort) ->
     case cowboy_req:header(<<"x-forwarded-port">>, Req, <<>>) of

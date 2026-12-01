@@ -82,7 +82,8 @@ fi
 
 # Two bound names on the same mock provider; only `video-model` gets the
 # leg flag (set below, after the seed — the seed predates the column).
-AGENT_KEY="sk-e2e-agent-key-$RANDOM"
+AGENT_KEY="sk-e2e-agent-key-videorelay"
+echo "$AGENT_KEY" > "$OUT/agent_key.txt"
 cat > "$OUT/seed.json" <<JSON
 {
   "agent_api_key": "$AGENT_KEY",
