@@ -190,7 +190,7 @@
       "type": "prometheus",
       "uid": "PBFA97CFB590B2093"
      },
-     "expr": "histogram_quantile(0.95, sum(rate(janus_request_duration_seconds_bucket[5m])) by (le))",
+     "expr": "histogram_quantile(0.95, sum(rate(janus_request_duration_seconds_bucket[10m])) by (le))",
      "instant": true,
      "refId": "A"
     }
@@ -641,7 +641,7 @@
       "type": "prometheus",
       "uid": "PBFA97CFB590B2093"
      },
-     "expr": "histogram_quantile(0.5, sum(rate(janus_request_duration_seconds_bucket[5m])) by (le))",
+     "expr": "histogram_quantile(0.5, sum(rate(janus_request_duration_seconds_bucket[10m])) by (le))",
      "legendFormat": "p50",
      "refId": "A"
     },
@@ -650,7 +650,7 @@
       "type": "prometheus",
       "uid": "PBFA97CFB590B2093"
      },
-     "expr": "histogram_quantile(0.95, sum(rate(janus_request_duration_seconds_bucket[5m])) by (le))",
+     "expr": "histogram_quantile(0.95, sum(rate(janus_request_duration_seconds_bucket[10m])) by (le))",
      "legendFormat": "p95",
      "refId": "B"
     },
@@ -659,7 +659,7 @@
       "type": "prometheus",
       "uid": "PBFA97CFB590B2093"
      },
-     "expr": "histogram_quantile(0.99, sum(rate(janus_request_duration_seconds_bucket[5m])) by (le))",
+     "expr": "histogram_quantile(0.99, sum(rate(janus_request_duration_seconds_bucket[10m])) by (le))",
      "legendFormat": "p99",
      "refId": "C"
     }
