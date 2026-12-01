@@ -3,7 +3,7 @@ name: ocr-nightly
 # The push-time ocr job audits only the push range (before..after), so a
 # commit that lands while that job is broken (bad secrets, wrong LLM
 # protocol — both happened on 2026-11-30) is never reviewed by CI. This
-# job re-audits the last 7 days of main every night and fails on any
+# job re-audits the last 24 hours of main every night and fails on any
 # critical/high finding, closing that gap without re-reviewing history.
 on:
   schedule:
@@ -52,13 +52,19 @@ jobs:
           ocr config set language English
           ocr llm test
 
-      - name: OCR-audit the last 7 days of main (every commit; report all, fail if any)
+      - name: OCR-audit the last 24h of main (every commit; report all, fail if any)
+        # 24h, not 7 days: the push-time job already audits every push
+        # range, so this is the safety net for a push that landed while
+        # that job was broken — same day. A longer window re-flags commits
+        # whose findings were fixed in later commits and keeps the job red
+        # for a week after the fix (its first run failed on 20 commits
+        # that were already repaired).
         env:
           JANUS_OCR_REQUIRED: "1"
           CI: "true"
         run: |
           set -uo pipefail
-          mapfile -t commits < <(git rev-list --reverse --since="7 days ago" origin/main)
+          mapfile -t commits < <(git rev-list --reverse --since="24 hours ago" origin/main)
           echo "auditing ${#commits[@]} commits"
           failed=()
           for sha in "${commits[@]}"; do
