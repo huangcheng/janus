@@ -30,6 +30,7 @@
     release_inflight/1,
     pick_route/2,
     pick_listing_route/2,
+    video_filter/2,
     %% Pure prefer-proto filter (eunit-tested with an injected lookup
     %% fun; production wires it to the catalog).
     prefer_proto_filter/3,
@@ -717,10 +718,18 @@ pick_from_routes(
         [] ->
             {error, no_route};
         _ ->
+            case video_filter(Routes1, Opts) of
+                {error, no_video_route} ->
+                    %% Distinct from no_route on purpose: the model has
+                    %% routes, none flagged for video — the operator must
+                    %% flag a leg (Router page), not add routes.
+                    bump_stat(video_unroutable),
+                    {error, no_video_route};
+                {ok, Routes2} ->
             Now = erlang:monotonic_time(millisecond),
             Available0 = [
                 R
-             || R <- Routes1,
+             || R <- Routes2,
                 not is_cooling(provider_target(R), Cool, Now),
                 not is_cooling(route_target(R), Cool, Now),
                 provider_enabled(R)
@@ -769,6 +778,28 @@ pick_from_routes(
                             end
                     end
             end
+            end
+    end.
+
+%% Video-input leg filter (v0.4). `require_video` in the pick opts (set by
+%% janus_http_proxy when the request carries a `video_url` part) keeps
+%% ONLY bindings flagged model_routes.video_input — the body passes
+%% through byte-identical, so the flag is the one thing standing between
+%% a video request and a provider that would 400 mid-stream. When routes
+%% exist but none is flagged the pick answers no_video_route (distinct
+%% from no_route): the fix is to flag a leg on the Router page, not to add
+%% routes. Pure + total for eunit.
+-spec video_filter([map()], map()) -> {ok, [map()]} | {error, no_video_route}.
+video_filter(Routes, Opts) when is_map(Opts) ->
+    case Opts of
+        #{require_video := true} ->
+            Flagged = [R || R <- Routes, janus_catalog:route_video_capable(R)],
+            case Flagged of
+                [] -> {error, no_video_route};
+                _ -> {ok, Flagged}
+            end;
+        _ ->
+            {ok, Routes}
     end.
 
 %% Prefer another provider when this one's keys are exhausted; shed

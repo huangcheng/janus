@@ -355,16 +355,64 @@ reject_unsupported_request(openai_responses, Provider, Map) ->
                     %% Responses→chat/anthropic: images ride the request
                     %% mapper (input_image → chat image_url). Other
                     %% providers still fail closed on multimodal.
-                    maybe_reject_vision(openai_responses, Provider, Map)
+                    case maybe_reject_vision(openai_responses, Provider, Map) of
+                        ok -> maybe_reject_video(openai_responses, Provider, Map);
+                        Err -> Err
+                    end
             end
     end;
 reject_unsupported_request(Client, Provider, Map) ->
     case maps:get(<<"n">>, Map, 1) of
         N when N =:= 1; N =:= undefined; N =:= null ->
-            maybe_reject_vision(Client, Provider, Map);
+            case maybe_reject_vision(Client, Provider, Map) of
+                ok -> maybe_reject_video(Client, Provider, Map);
+                Err -> Err
+            end;
         _ ->
             {error, {translate_unsupported, <<"n>1 not supported">>}}
     end.
+
+%% Video input rides the gateway ONLY as the OpenAI-Chat `video_url`
+%% part, chat face -> chat-protocol provider, byte-identical (v0.4). Every
+%% other pair fails closed here with a precise message — never a dialect
+%% mapping to a provider's private video form, and never a silent drop.
+%% Responses / Anthropic clients have no native video item; their
+%% `input_video` / `video` part types reach this reject as "video" so the
+%% message can name the standard workaround (frames as image parts).
+-spec maybe_reject_video(atom(), atom(), map()) -> ok | {error, term()}.
+maybe_reject_video(openai_chat, openai_chat, _Map) ->
+    ok;
+maybe_reject_video(_Client, _Provider, Map) ->
+    case
+        janus_http_proxy_vision:request_has_video(Map) orelse
+            content_has_video_part(Map)
+    of
+        true ->
+            {error,
+                {translate_unsupported,
+                    <<"video input (video_url) is passed through only from the chat face to chat-protocol providers; send extracted frames as image parts for this face/provider">>}};
+        false ->
+            ok
+    end.
+
+%% `input_video` / `video` part types anywhere in messages/input/content
+%% (the Responses/Anthropic spellings of a video part).
+content_has_video_part(Map) when is_map(Map) ->
+    lists:any(
+        fun(Key) -> part_list_has_video(maps:get(Key, Map, undefined)) end,
+        [<<"messages">>, <<"input">>, <<"content">>]
+    );
+content_has_video_part(_) ->
+    false.
+
+part_list_has_video(L) when is_list(L) ->
+    lists:any(fun part_is_video/1, L);
+part_list_has_video(_) ->
+    false.
+
+part_is_video(#{<<"type">> := T}) when T =:= <<"input_video">>; T =:= <<"video">> -> true;
+part_is_video(#{<<"content">> := C}) -> part_list_has_video(C);
+part_is_video(_) -> false.
 
 %% Images translate on chat↔anthropic (Phase 1) and on Responses→
 %% chat/anthropic (request mapper + stream emitters already cover the

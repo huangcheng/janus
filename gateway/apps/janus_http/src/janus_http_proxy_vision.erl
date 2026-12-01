@@ -6,7 +6,42 @@
 %%%-------------------------------------------------------------------
 -module(janus_http_proxy_vision).
 
--export([request_has_image/1]).
+-export([request_has_image/1, request_has_video/1]).
+
+%% Video parts (v0.4): the ONE standard shape is the OpenAI-Chat content
+%% part `{"type":"video_url","video_url":{"url":…}}` — accepted as-is by
+%% every chat-protocol provider the fleet rides (dashscope compatible
+%% mode, stepfun, ark, zhipu) and passed through byte-identical. Responses
+%% and Anthropic Messages have no native video item, so `input_video` /
+%% `video` types on those faces are NOT detected here as "video the
+%% gateway can carry" — the translate pre-flight rejects them with a
+%% precise 400 instead (janus_protocol_translate:maybe_reject_video/3).
+%% A `video_url` with an empty url is not a video part (echoed tool
+%% results carry nulls).
+request_has_video(Map) when is_map(Map) ->
+    item_list_has_video(maps:get(<<"messages">>, Map, undefined));
+request_has_video(_) ->
+    false.
+
+item_list_has_video(Items) when is_list(Items) ->
+    lists:any(fun item_has_video/1, Items);
+item_list_has_video(_) ->
+    false.
+
+item_has_video(#{<<"content">> := C}) -> content_has_video(C);
+item_has_video(_) -> false.
+
+content_has_video(Parts) when is_list(Parts) ->
+    lists:any(fun part_has_video/1, Parts);
+content_has_video(_) ->
+    false.
+
+part_has_video(#{<<"type">> := <<"video_url">>, <<"video_url">> := #{<<"url">> := U}}) when
+    is_binary(U), U =/= <<>>
+->
+    true;
+part_has_video(_) ->
+    false.
 
 %% Both keys, OR-ed rather than first-match: a body carrying `messages`
 %% and `input` together would otherwise have its images inspected only in

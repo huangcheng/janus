@@ -18,7 +18,9 @@
     retention_days/0,
     sweep/0,
     create/4,
+    create/5,
     fetch/2,
+    fetch_public/1,
     list/1,
     remove/2,
     materialize/2,
@@ -101,9 +103,22 @@ gc_blobs([Sha | Rest], N) ->
 -spec create(pos_integer(), binary(), binary(), binary()) ->
     {ok, map()} | {error, too_large | empty_file | quota_exceeded | term()}.
 create(AgentKeyId, Filename, ContentType, Bytes) ->
+    create(AgentKeyId, Filename, ContentType, Bytes, <<"file-extract">>).
+
+%% `purpose=video` rides its own size ceiling (janus_files_video:max_bytes,
+%% operator knob) — everything else keeps the 50 MiB per-file limit, which
+%% is right for the inline-expansion path those files feed.
+-spec create(pos_integer(), binary(), binary(), binary(), binary()) ->
+    {ok, map()} | {error, too_large | empty_file | quota_exceeded | term()}.
+create(AgentKeyId, Filename, ContentType, Bytes, Purpose) ->
     Size = byte_size(Bytes),
+    Cap =
+        case Purpose =:= janus_files_video:purpose() of
+            true -> janus_files_video:max_bytes();
+            false -> ?MAX_FILE_BYTES
+        end,
     if
-        Size > ?MAX_FILE_BYTES ->
+        Size > Cap ->
             {error, too_large};
         Size =:= 0 ->
             {error, empty_file};
@@ -112,11 +127,11 @@ create(AgentKeyId, Filename, ContentType, Bytes) ->
                 {ok, Free} when Free < Size ->
                     {error, quota_exceeded};
                 {ok, _} ->
-                    put_blob(AgentKeyId, Filename, ContentType, Bytes, Size)
+                    put_blob(AgentKeyId, Filename, ContentType, Bytes, Size, Purpose)
             end
     end.
 
-put_blob(AgentKeyId, Filename, ContentType, Bytes, Size) ->
+put_blob(AgentKeyId, Filename, ContentType, Bytes, Size, Purpose) ->
     Sha = binary:encode_hex(crypto:hash(sha256, Bytes)),
     case janus_files_store:put(Sha, Bytes) of
         ok ->
@@ -127,12 +142,12 @@ put_blob(AgentKeyId, Filename, ContentType, Bytes, Size) ->
                     <<"INSERT INTO files "
                       "(id, agent_key_id, filename, content_type, purpose, "
                       " sha256, size_bytes, created_at, store) "
-                      "VALUES (?, ?, ?, ?, 'file-extract', ?, ?, ?, 'fs')">>,
-                    [Id, AgentKeyId, Filename, ContentType, Sha, Size, Now]
+                      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'fs')">>,
+                    [Id, AgentKeyId, Filename, ContentType, Purpose, Sha, Size, Now]
                 )
             of
                 {ok, _} ->
-                    {ok, file_object(Id, Filename, Size, Now)};
+                    {ok, file_object(Id, Filename, Size, Now, Purpose)};
                 {error, Reason} = Err ->
                     _ = logger:warning(#{
                         what => files_meta_insert_failed, reason => Reason
@@ -159,6 +174,37 @@ fetch(AgentKeyId, Id) ->
             end;
         {error, _} = Err ->
             Err
+    end.
+
+%% Signed public fetch (janus_files_video:verify/3 has already vouched for
+%% the caller): meta by id alone, no agent scoping. Only the video relay
+%% uses this — a signature is a capability bound to one file id.
+-spec fetch_public(binary()) -> {ok, map(), binary()} | {error, not_found | term()}.
+fetch_public(Id) ->
+    case
+        janus_db_conn:query(
+            <<"SELECT filename, content_type, purpose, sha256, size_bytes, created_at "
+              "FROM files WHERE id = ?">>,
+            [Id]
+        )
+    of
+        {ok, [{Filename, ContentType, Purpose, Sha, Size, Created}]} ->
+            Meta = #{
+                id => Id,
+                filename => Filename,
+                content_type => ContentType,
+                purpose => Purpose,
+                sha256 => Sha,
+                size_bytes => Size,
+                created_at => Created
+            },
+            case janus_files_store:get(Sha) of
+                {ok, Bytes} -> {ok, Meta, Bytes};
+                {error, not_found} -> {error, not_found};
+                {error, Reason} -> {error, Reason}
+            end;
+        _ ->
+            {error, not_found}
     end.
 
 -spec list(pos_integer()) -> {ok, [map()]}.
@@ -561,9 +607,6 @@ meta(AgentKeyId, Id) ->
         _ ->
             {error, not_found}
     end.
-
-file_object(Id, Filename, Size, Created) ->
-    file_object(Id, Filename, Size, Created, <<"file-extract">>).
 
 file_object(Id, Filename, Size, Created, Purpose) ->
     #{

@@ -1764,6 +1764,17 @@ first_available(Names, #{vision := true} = Constraint) when is_list(Names) ->
         [] -> first_available_unfiltered(Names, Constraint);
         _ -> first_available_unfiltered(VisionNames, Constraint)
     end;
+first_available(Names, #{video := true} = Constraint) when is_list(Names) ->
+    %% Video-carrying requests (v0.4): ONLY members with a binding flagged
+    %% video_input. No unfiltered fallback — an unflagged member would
+    %% 400 mid-stream after a 200, which is the one failure the leg gate
+    %% exists to make impossible; an uncurated tier answers "no eligible
+    %% member" instead, and the walk reports it.
+    VideoNames = [N || N <- Names, janus_catalog:video_capable(N)],
+    case VideoNames of
+        [] -> error;
+        _ -> first_available_unfiltered(VideoNames, Constraint)
+    end;
 first_available(Names, Constraint) when is_list(Names) ->
     first_available_unfiltered(Names, Constraint).
 

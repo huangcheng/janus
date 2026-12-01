@@ -21,6 +21,7 @@
 -define(FAMILIES, #{
     requests_total => {counter, <<"Client LLM requests (terminal outcomes).">>},
     requests_with_images_total => {counter, <<"Client LLM requests whose body carried image parts (image_url / image / input_image), by face.">>},
+    requests_with_video_total => {counter, <<"Client LLM requests whose body carried video parts (video_url), by face.">>},
     upstream_requests_total => {counter, <<"Terminal client outcomes by provider (failover inner attempts excluded).">>},
     usage_writer_dropped_total => {counter, <<"Usage events dropped by the writer.">>},
     request_duration_seconds => {histogram, <<"End-to-end request duration (streams include client drain).">>},
@@ -117,6 +118,7 @@
 -define(UNITS, #{
     requests_total => <<"{request}">>,
     requests_with_images_total => <<"{request}">>,
+    requests_with_video_total => <<"{request}">>,
     upstream_requests_total => <<"{request}">>,
     usage_writer_dropped_total => <<"{row}">>,
     request_duration_seconds => <<"s">>,

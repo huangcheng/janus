@@ -43,16 +43,105 @@ init(Req0, State) ->
                 }
             });
         true ->
-            case janus_http_auth:require_agent(Req1) of
-                {ok, #{id := AgentKeyId} = _Agent, Req2} ->
-                    route(cowboy_req:method(Req2), cowboy_req:path_info(Req2), AgentKeyId, Req2, State);
-                {ok, _AgentWithoutId, Req2} ->
-                    reply_json(Req2, State, 401, #{
-                        error => #{message => <<"agent key has no id">>, type => <<"janus_error">>}
-                    });
-                {error, ReqErr} ->
-                    {ok, ReqErr, State}
+            case signed_content_request(Req1) of
+                {ok, Id, ReqS} ->
+                    %% The video relay's public fetch: no bearer, a
+                    %% signature bound to this file id and an expiry
+                    %% (janus_files_video). Providers fetch this way.
+                    signed_content(Id, ReqS, State);
+                _ ->
+                    case janus_http_auth:require_agent(Req1) of
+                        {ok, #{id := AgentKeyId} = _Agent, Req2} ->
+                            route(cowboy_req:method(Req2), cowboy_req:path_info(Req2), AgentKeyId, Req2, State);
+                        {ok, _AgentWithoutId, Req2} ->
+                            reply_json(Req2, State, 401, #{
+                                error => #{message => <<"agent key has no id">>, type => <<"janus_error">>}
+                            });
+                        {error, ReqErr} ->
+                            {ok, ReqErr, State}
+                    end
             end
+    end.
+
+%% GET /v1/files/{id}/content?exp=…&sig=… WITHOUT an Authorization header.
+%% A request that carries a bearer keeps the normal agent-scoped path
+%% (the signature is never a way around ownership for authenticated
+%% callers — it simply is not consulted).
+signed_content_request(Req) ->
+    case cowboy_req:method(Req) of
+        <<"GET">> ->
+            case cowboy_req:path_info(Req) of
+                [Id, <<"content">>] ->
+                    Qs = cowboy_req:parse_qs(Req),
+                    HasBearer =
+                        case cowboy_req:header(<<"authorization">>, Req, <<>>) of
+                            B when byte_size(B) > 0 -> true;
+                            _ -> false
+                        end,
+                    case {HasBearer, lists:keyfind(<<"sig">>, 1, Qs), lists:keyfind(<<"exp">>, 1, Qs)} of
+                        {false, {_, Sig}, {_, Exp}} -> {ok, Id, Req#{janus_signed => {Sig, Exp}}};
+                        _ -> not_signed
+                    end;
+                _ ->
+                    not_signed
+            end;
+        _ ->
+            not_signed
+    end.
+
+signed_content(Id, Req, State) ->
+    {Sig, Exp} = maps:get(janus_signed, Req),
+    case janus_files_video:verify(Id, Exp, Sig) of
+        true ->
+            case janus_files:fetch_public(Id) of
+                {ok, #{content_type := Mime}, Bytes} ->
+                    reply_bytes(Req, State, Mime, Bytes);
+                {error, not_found} ->
+                    not_found(Req, State, Id);
+                {error, Reason} ->
+                    reply_json(Req, State, 500, #{error => #{message => fmt(Reason), type => <<"janus_error">>}})
+            end;
+        false ->
+            %% Same answer as a missing file: a bad signature must not
+            %% learn that the id exists.
+            not_found(Req, State, Id)
+    end.
+
+%% Bytes with single-range support: a provider's fetcher may ask for
+%% `Range: bytes=…` on an mp4; answering 206 keeps it from re-pulling
+%% the whole object, and 416 with the size is the honest refusal.
+reply_bytes(Req, State, Mime, Bytes) ->
+    Size = byte_size(Bytes),
+    case janus_files_video:byte_range(cowboy_req:header(<<"range">>, Req), Size) of
+        full ->
+            Req2 = cowboy_req:reply(200, #{
+                <<"content-type">> => Mime,
+                <<"content-length">> => integer_to_binary(Size),
+                <<"accept-ranges">> => <<"bytes">>
+            }, Bytes, Req),
+            {ok, Req2, State};
+        {Start, End} ->
+            Len = End - Start + 1,
+            Req2 = cowboy_req:reply(206, #{
+                <<"content-type">> => Mime,
+                <<"content-length">> => integer_to_binary(Len),
+                <<"content-range">> => <<"bytes ", (integer_to_binary(Start))/binary, "-",
+                    (integer_to_binary(End))/binary, "/", (integer_to_binary(Size))/binary>>,
+                <<"accept-ranges">> => <<"bytes">>
+            }, binary:part(Bytes, Start, Len), Req),
+            {ok, Req2, State};
+        unsatisfiable ->
+            Req2 = cowboy_req:reply(416, #{
+                <<"content-range">> => <<"bytes */", (integer_to_binary(Size))/binary>>
+            }, <<>>, Req),
+            {ok, Req2, State};
+        invalid ->
+            Req2 = cowboy_req:reply(200, #{
+                <<"content-type">> => Mime,
+                <<"content-length">> => integer_to_binary(Size),
+                <<"accept-ranges">> => <<"bytes">>
+            }, Bytes, Req),
+            {ok, Req2, State}
     end.
 
 route(<<"POST">>, undefined, AgentKeyId, Req, State) ->
@@ -77,13 +166,7 @@ route(<<"GET">>, [Id], AgentKeyId, Req, State) ->
 route(<<"GET">>, [Id, <<"content">>], AgentKeyId, Req, State) ->
     case janus_files:fetch(AgentKeyId, Id) of
         {ok, #{content_type := Mime}, Bytes} ->
-            Req2 = cowboy_req:reply(
-                200,
-                #{<<"content-type">> => Mime},
-                Bytes,
-                Req
-            ),
-            {ok, Req2, State};
+            reply_bytes(Req, State, Mime, Bytes);
         {error, not_found} ->
             not_found(Req, State, Id);
         {error, Reason} ->
@@ -125,14 +208,25 @@ upload(AgentKeyId, Req, State) ->
                                     #{<<"purpose">> := P} when is_binary(P) -> P;
                                     _ -> <<"file-extract">>
                                 end,
-                            _ = Purpose,
-                            case janus_files:create(AgentKeyId, Filename, Mime, Bytes) of
+                            IsVideo = Purpose =:= janus_files_video:purpose(),
+                            case IsVideo andalso not janus_files_video:mime_allowed(Mime) of
+                                true ->
+                                    reply_json(Req2, State, 400, #{
+                                        error => #{
+                                            message =>
+                                                <<"purpose=video accepts video/mp4, video/webm, video/quicktime or video/x-matroska; got '", Mime/binary, "'">>,
+                                            type => <<"invalid_request_error">>,
+                                            code => <<"unsupported_video_type">>
+                                        }
+                                    });
+                                false ->
+                            case janus_files:create(AgentKeyId, Filename, Mime, Bytes, Purpose) of
                                 {ok, Obj} ->
-                                    reply_json(Req2, State, 200, Obj);
+                                    reply_json(Req2, State, 200, with_video_url(Obj, Req2));
                                 {error, too_large} ->
                                     reply_json(Req2, State, 413, #{
                                         error => #{
-                                            message => <<"file exceeds the 50 MiB per-file limit">>,
+                                            message => too_large_message(Purpose),
                                             type => <<"invalid_request_error">>,
                                             code => <<"file_too_large">>
                                         }
@@ -159,6 +253,7 @@ upload(AgentKeyId, Req, State) ->
                                             type => <<"janus_error">>
                                         }
                                     })
+                            end
                             end;
                         {ok, #{files := []}} ->
                             reply_json(Req, State, 400, #{
@@ -206,6 +301,61 @@ not_found(Req, State, Id) ->
     }).
 
 %% ---- helpers ---------------------------------------------------------
+
+%% The video relay's hand-off: a `purpose=video` upload answers the
+%% standard file object plus `url` — a signed, expiring public content
+%% URL the client pastes into the chat `video_url` part, and which the
+%% PROVIDER fetches. The base is the client's own view of the gateway
+%% (Host + forwarded proto), so no public base URL has to be configured;
+%% `JANUS_PUBLIC_BASE_URL` overrides it when the front proxy rewrites
+%% hosts. Only video uploads get a URL: every other purpose is fetched
+%% with the bearer, and minting public links for them would widen their
+%% exposure for nothing.
+with_video_url(#{purpose := P, id := Id} = Obj, Req) when is_map(Obj) ->
+    case P =:= janus_files_video:purpose() of
+        true ->
+            Exp = os:system_time(second) + janus_files_video:url_ttl(),
+            Obj#{url => janus_files_video:signed_url(public_base(Req), Id, Exp)};
+        false ->
+            Obj
+    end;
+with_video_url(Obj, _Req) ->
+    Obj.
+
+public_base(Req) ->
+    case os:getenv("JANUS_PUBLIC_BASE_URL") of
+        S when is_list(S), S =/= "" ->
+            iolist_to_binary(string:trim(S, trailing, "/"));
+        _ ->
+            %% The listener's own scheme unless a front proxy says
+            %% otherwise (production terminates TLS and forwards
+            %%  x-forwarded-proto; the e2e talks plain http).
+            Scheme =
+                case cowboy_req:header(<<"x-forwarded-proto">>, Req, <<>>) of
+                    <<"http">> -> <<"http">>;
+                    <<"https">> -> <<"https">>;
+                    _ -> cowboy_req:scheme(Req)
+                end,
+            %% Keep a non-default port (dev/e2e runs on :8080); the front
+            %% proxy in production forwards the public host on 443.
+            Port = cowboy_req:port(Req),
+            Default = case Scheme of <<"http">> -> 80; _ -> 443 end,
+            PortSuffix =
+                case Port =:= Default of
+                    true -> <<>>;
+                    false -> <<":", (integer_to_binary(Port))/binary>>
+                end,
+            <<Scheme/binary, "://", (cowboy_req:host(Req))/binary, PortSuffix/binary>>
+    end.
+
+too_large_message(Purpose) ->
+    case Purpose =:= janus_files_video:purpose() of
+        true ->
+            Lim = janus_files_video:max_bytes() div (1024 * 1024),
+            <<"file exceeds the video per-file limit of ", (integer_to_binary(Lim))/binary, " MiB">>;
+        false ->
+            <<"file exceeds the 50 MiB per-file limit">>
+    end.
 
 %% janus_multipart's file parts carry name/filename/content_type/data.
 filename_of(#{filename := F}) when is_binary(F), F =/= <<>> -> F;

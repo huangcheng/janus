@@ -47,6 +47,8 @@
     listing_enabled/2,
     model_modality/1,
     vision_capable/1,
+    video_capable/1,
+    route_video_capable/1,
     listing_names/0,
     listings_summary/0,
     lookup_model/1,
@@ -509,6 +511,32 @@ vision_capable(Name) when is_binary(Name) ->
     end;
 vision_capable(_) ->
     false.
+
+%% @doc Whether `Name` has at least one ENABLED binding flagged for video
+%% input (model_routes.video_input). Leg-level by design: a combined model
+%% can mix a video-capable provider with one that is not, and the pick
+%% must then be confined to the capable leg (janus_lb:video_filter/2).
+%% Direct provider listings carry no flag and are therefore NOT
+%% video-capable — fail closed until the operator binds and flags a leg.
+-spec video_capable(binary()) -> boolean().
+video_capable(Name) when is_binary(Name) ->
+    case lookup_model(Name) of
+        {ok, #{id := Id}} ->
+            lists:any(
+                fun(R) -> maps:get(enabled, R, true) andalso route_video_capable(R) end,
+                routes_for_model(Id)
+            );
+        _ ->
+            false
+    end;
+video_capable(_) ->
+    false.
+
+%% @doc One binding's video flag (the catalog normalizes the SMALLINT 0/1
+%% to a boolean at load; absent = false).
+-spec route_video_capable(map()) -> boolean().
+route_video_capable(Route) when is_map(Route) ->
+    maps:get(video_input, Route, false) =:= true.
 
 %% Pass-through merge of raw provider catalog entries (binary JSON
 %% keys): numbers take the max across providers, booleans OR, and every
@@ -1051,7 +1079,8 @@ insert_routes(Tid, Rows) ->
                 upstream_model_id => row_get(Row, upstream_model_id),
                 weight => weight_or_1(row_get(Row, weight, 1)),
                 priority => to_int(row_get(Row, priority, 0), 0),
-                enabled => truthy(row_get(Row, enabled, true))
+                enabled => truthy(row_get(Row, enabled, true)),
+                video_input => truthy(row_get(Row, video_input, false))
             },
             maps:update_with(ModelId, fun(Rs) -> [Route | Rs] end, [Route], Acc)
         end,

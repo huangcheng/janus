@@ -15,6 +15,7 @@
     is_advanceable_pick_error/1,
     pick_error_status/1,
     vision_gate/2,
+    video_gate/2,
     record_failover_row/3,
     bump_failed_maybe/1,
     error_map/3,
@@ -432,16 +433,33 @@ vision_gate(Name, Constraint) when is_map(Constraint) ->
         false -> ok
     end.
 
+%% Video leg gate (v0.4): a video-carrying request may only land on a
+%% name with an enabled binding flagged model_routes.video_input. Unlike
+%% vision there is no "degrade to unfiltered" fallback — an unflagged
+%% name would 400 mid-stream — so a tier with no flagged member is simply
+%% not eligible (the walk then exhausts with no_video among the reasons).
+-spec video_gate(binary(), map()) -> ok | skip.
+video_gate(Name, Constraint) when is_map(Constraint) ->
+    case maps:get(video, Constraint, false) andalso not janus_catalog:video_capable(Name) of
+        true -> skip;
+        false -> ok
+    end.
+
 probe_next_name_unguarded(Name, ClientProto, Map) ->
     Constraint = #{
         client_proto => ClientProto,
         stream => janus_http_proxy:stream_translate_blocked_for(ClientProto, Map),
-        vision => janus_http_proxy:request_has_image(Map)
+        vision => janus_http_proxy:request_has_image(Map),
+        video => janus_http_proxy:request_has_video(Map)
     },
     case vision_gate(Name, Constraint) of
         skip ->
             {skip, no_vision};
         ok ->
+            case video_gate(Name, Constraint) of
+                skip ->
+                    {skip, no_video};
+                ok ->
             case janus_auto:model_available(Name) of
                 false ->
                     {skip, unavailable};
@@ -462,6 +480,7 @@ probe_next_name_unguarded(Name, ClientProto, Map) ->
                                     end
                             end
                     end
+            end
             end
     end.
 
@@ -497,6 +516,11 @@ pick_probe_route(Name, ClientProto, Map) ->
             {skip, all_cooling};
         {error, {all_cooling, _}} ->
             {skip, all_cooling};
+        {error, no_video_route} ->
+            %% The LB's own leg gate fired inside the probe pick (the
+            %% video_gate above is name-level; this is the binding-level
+            %% truth). Same vocabulary as the gate.
+            {skip, no_video};
         {error, _} ->
             %% Not a cooling condition (provider_disabled, malformed
             %% route, ...): report the module's generic skip vocabulary
@@ -634,6 +658,7 @@ skip_reason(wrong_modality) -> wrong_modality;
 skip_reason(protocol_requires_native) -> protocol_requires_native;
 skip_reason(all_cooling) -> all_cooling;
 skip_reason(no_vision) -> no_vision;
+skip_reason(no_video) -> no_video;
 %% Closed set, same reason as exhaust_reason/1: an unmapped atom must not
 %% mint a new time series per request.
 skip_reason(R) ->
@@ -1132,6 +1157,10 @@ pick_error_status(provider_disabled) -> 503;
 pick_error_status(keys_disabled) -> 503;
 pick_error_status(missing_provider_key) -> 503;
 pick_error_status(catalog_not_ready) -> 503;
+%% A model with routes but no binding flagged for video: the operator's
+%% configuration is incomplete, which is a client-visible 4xx (the request
+%% asked for something this model cannot carry yet), not a 404 "no route".
+pick_error_status(no_video_route) -> 400;
 pick_error_status(_) -> 404.
 
 do_reply_pick_error(ClientProto, Req, State, all_cooling) ->
@@ -1183,6 +1212,15 @@ do_reply_pick_error(openai_decisions, Req, State, _Reason) ->
         404,
         <<"no_route">>,
         <<"no decisions-capable route for model (provider protocol must be openai_decisions)">>
+    );
+do_reply_pick_error(ClientProto, Req, State, no_video_route) ->
+    janus_http_proxy:reply_err(
+        ClientProto,
+        Req,
+        State,
+        400,
+        <<"video_input_unavailable">>,
+        <<"this model has no binding flagged for video input; flag a leg on the Router page (video_url passes through only to flagged chat-protocol bindings)">>
     );
 do_reply_pick_error(ClientProto, Req, State, _Reason) ->
     janus_http_proxy:reply_err(ClientProto, Req, State, 404, <<"no_route">>, <<"no route for model">>).

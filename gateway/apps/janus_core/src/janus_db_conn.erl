@@ -338,10 +338,10 @@ do_fetch_catalog(#state{mod = M, conn = C}) ->
         {models, <<"SELECT id, name, enabled FROM models ORDER BY id">>, [id, name, enabled]},
         {model_routes,
             <<
-                "SELECT model_id, provider_id, upstream_model_id, weight, priority, enabled "
+                "SELECT model_id, provider_id, upstream_model_id, weight, priority, enabled, video_input "
                 "FROM model_routes ORDER BY model_id, priority, provider_id"
             >>,
-            [model_id, provider_id, upstream_model_id, weight, priority, enabled]},
+            [model_id, provider_id, upstream_model_id, weight, priority, enabled, video_input]},
         {providers,
             <<
                 "SELECT id, name, base_url, protocol, enabled, region_tag, affinity_node "

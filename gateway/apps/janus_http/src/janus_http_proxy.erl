@@ -264,6 +264,7 @@ handle_body(ClientProto, Agent, Body, Req, State) ->
                 {Body1, Map1} ->
                     {Body2, Map2} = maybe_repair_tools(ClientProto, Body1, Map1),
                     maybe_count_images(ClientProto, Map2),
+                    maybe_count_video(ClientProto, Map2),
                     case extract_model(ClientProto, Map1) of
                         {ok, Model} ->
                             %% Seed before the allowlist reject so the reject log
@@ -345,6 +346,21 @@ maybe_count_images(ClientProto, Map) ->
 
 %% Image-shape detection: peeled to janus_http_proxy_vision.
 request_has_image(A) -> janus_http_proxy_vision:request_has_image(A).
+request_has_video(A) -> janus_http_proxy_vision:request_has_video(A).
+
+%% Requests carrying video parts (video_url), counted by face — the
+%% twin of requests_with_images_total, and the one number that says
+%% whether the video leg gate is seeing traffic at all.
+maybe_count_video(ClientProto, Map) ->
+    case request_has_video(Map) of
+        true ->
+            janus_metrics:inc(requests_with_video_total, #{
+                endpoint => janus_http_classify:endpoint(get(janus_req_path)),
+                protocol => ClientProto
+            });
+        false ->
+            ok
+    end.
 
 extract_model(_Proto, Map) ->
     case maps:get(<<"model">>, Map, undefined) of
@@ -423,7 +439,8 @@ proxy_model(ClientProto, ModelName, Body, Map, Req, State, Agent) ->
         stream =>
             stream_translate_blocked_for(ClientProto, Map) orelse
                 janus_protocol_translate:has_responses_built_in_tool(Map),
-        vision => request_has_image(Map)
+        vision => request_has_image(Map),
+        video => request_has_video(Map)
     },
     case janus_auto:maybe_route(ModelName, Map, AutoConstraint) of
         {ok, Target, Meta} when is_map(Meta) ->
@@ -889,11 +906,20 @@ stream_pick_opts(ClientProto, Map) ->
         janus_protocol_translate:wants_stream(Map) orelse
             (ClientProto =:= openai_responses andalso
                 janus_protocol_translate:has_responses_built_in_tool(Map)),
+    %% A video-carrying request is confined to bindings flagged
+    %% model_routes.video_input (janus_lb:video_filter/2). Fail closed:
+    %% no flagged leg -> no_video_route -> a distinct 400, never a 200
+    %% that dies mid-stream on a provider that cannot take video.
+    WithVideo =
+        case request_has_video(Map) of
+            true -> Base#{require_video => true};
+            false -> Base
+        end,
     case Bias of
         true ->
-            Base#{prefer_proto => atom_to_binary(ClientProto, utf8)};
+            WithVideo#{prefer_proto => atom_to_binary(ClientProto, utf8)};
         false ->
-            Base
+            WithVideo
     end.
 
 -define(COMPUTER_USE_TOOLS, [<<"computer_20250124">>]).
@@ -990,9 +1016,16 @@ built_in_tool_reject(_ClientProto, _ProviderProto, _Map) ->
 
 dispatch_after_computer_use(ClientProto, ProviderProto, Route, Body, Map, Req, State) ->
     WantStream = janus_protocol_translate:wants_stream(Map),
+    %% Usage modality: a video-carrying chat request books as `video` so
+    %% cost can be split by input kind (the column defaults to chat).
+    Modality =
+        case request_has_video(Map) of
+            true -> <<"video">>;
+            false -> <<"chat">>
+        end,
     case get(janus_usage_ctx) of
         undefined -> ok;
-        Ctx0 -> put(janus_usage_ctx, Ctx0#{stream => WantStream})
+        Ctx0 -> put(janus_usage_ctx, Ctx0#{stream => WantStream, modality => Modality})
     end,
     Native = ClientProto =:= ProviderProto,
     %% C-1 (audit 2026-10-07): streaming toward a Responses-protocol
@@ -2682,7 +2715,7 @@ do_track(Status, Route, Usage, Observe) ->
     case get(janus_usage_ctx) of
         undefined ->
             ok;
-        #{started := Started, agent := Agent, client_proto := Proto, stream := Stream} when
+        #{started := Started, agent := Agent, client_proto := Proto, stream := Stream} = Ctx when
             is_map(Agent)
         ->
             LatencyMs =
@@ -2780,6 +2813,9 @@ do_track(Status, Route, Usage, Observe) ->
                         provider_key_id => key_id_of(Route),
                         protocol => Proto,
                         stream => usage_bool_int(Stream),
+                        %% `video` for a video-carrying request (seeded in
+                        %% the usage ctx at dispatch), chat otherwise.
+                        modality => maps:get(modality, Ctx, <<"chat">>),
                         status => Status,
                         prompt => Prompt,
                         completion => Completion,
