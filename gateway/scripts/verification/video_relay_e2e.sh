@@ -82,7 +82,9 @@ fi
 
 # Two bound names on the same mock provider; only `video-model` gets the
 # leg flag (set below, after the seed — the seed predates the column).
-AGENT_KEY="sk-e2e-agent-key-videorelay"
+# Fixed so a failing run can be replayed by hand; deliberately NOT
+# `sk-`-prefixed — gitleaks treats that shape as a live provider key.
+AGENT_KEY="e2e-videorelay-agent-key"
 echo "$AGENT_KEY" > "$OUT/agent_key.txt"
 cat > "$OUT/seed.json" <<JSON
 {
