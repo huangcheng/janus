@@ -72,8 +72,10 @@ rewrite_image() {
     " 2>&1 | grep -vE "orphan containers|^$" || return 1
     # The compose service name is not the container name (the project
     # prefixes it: service `dashboard` runs as `janus-dashboard`), so the
-    # running image is read through compose, never by the bare service name.
-    ssh_node "$MASTER_HOST" "
+    # running image is read through compose on the node that was just
+    # rolled (`$host`, which is a worker for `deploy --workers`), never
+    # by the bare service name and never by the master.
+    ssh_node "$host" "
         cd '$REMOTE_STACK_DIR'
         cid=\$(docker compose $compose_args ps -q '$svc')
         docker inspect \"\$cid\" --format '   running={{.Config.Image}}'

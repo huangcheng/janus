@@ -55,6 +55,10 @@
     %% that cannot see the image cannot protect anything, so the shapes it
     %% accepts are pinned by eunit.
     request_has_image/1,
+    %% Video detection feeds the failover walk's video gate the same way
+    %% (janus_http_proxy_failover calls it remotely); the CI "remote
+    %% calls resolve" job caught it missing on the first roll.
+    request_has_video/1,
     vision_gate/2,
     %% SSE keepalive framing (native path): pure, so eunit can pin the
     %% event-boundary rule without a socket.

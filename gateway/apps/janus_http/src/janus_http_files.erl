@@ -342,7 +342,8 @@ public_base(Req) ->
                     <<"https">> ->
                         {<<"https">>, forwarded_port_suffix(Req, <<"443">>)};
                     _ ->
-                        S = cowboy_req:scheme(Req),
+                        %% cowboy 2.x answers the ATOM http | https here.
+                        S = atom_to_binary(cowboy_req:scheme(Req), utf8),
                         P = cowboy_req:port(Req),
                         Default = case S of <<"http">> -> 80; _ -> 443 end,
                         case P =:= Default of
