@@ -114,17 +114,18 @@ do not compensate by exploding the tree into tiny one-helper files.
     because `rebar3 eunit` exits 0 when nothing ran;
   - `../scripts/verification/assert_source_line_budget.sh` — hard-fail
     source files over 4000 lines (OCR `too_large`); warn over 2500;
-  - `ocr` job — every commit in the push is audited with
-    `scripts/verification/ocr_audit_commit.sh` (critical/high fail);
   - dashboard: `scripts/lint_all.sh` (ruff + SPA typecheck + build).
-- **OCR audits every commit.** Enable the checked-in hooks once per
-  clone: `git config core.hooksPath .githooks`. `pre-commit` audits the
-  working tree; `pre-push` audits each commit in the push range. Missing
-  `ocr` is a soft skip locally unless `JANUS_OCR_REQUIRED=1`. CI always
-  requires OCR. Install: `npm i -g @alibaba-group/open-code-review`.
-  GitHub Actions secrets for the `ocr` job (names only — never commit
-  values): `OCR_LLM_URL`, `OCR_LLM_TOKEN`, `OCR_LLM_MODEL`, and when
-  needed `OCR_USE_ANTHROPIC`.
+- **OCR audits every commit — locally, never in CI.** Enable the
+  checked-in hooks once per clone: `git config core.hooksPath .githooks`.
+  `pre-commit` audits the working tree; `pre-push` audits each commit in
+  the push range. Missing `ocr` is a soft skip locally unless
+  `JANUS_OCR_REQUIRED=1`. Install: `npm i -g @alibaba-group/open-code-review`.
+  OCR needs an LLM key, and LLM keys do not go into GitHub Actions
+  secrets or any hosted CI — there is deliberately no `ocr` job in
+  `.github/workflows`; the review lives on the developer's machine next
+  to its own key (`~/.opencodereview/config.json`). Before pushing a
+  batch, run `scripts/verification/ocr_audit_commit.sh <sha>` per commit
+  with `JANUS_OCR_REQUIRED=1`.
 - Checked-in EUnit suites are supported and expected. This supersedes
   the earlier "no checked-in tests" rule: characterization tests are
   the cheapest way to pin a seam before changing it.
