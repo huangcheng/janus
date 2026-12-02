@@ -14,6 +14,8 @@
     failover_knobs/0,
     is_advanceable_pick_error/1,
     pick_error_status/1,
+    entitlement_rows_for/2,
+    classify_with_rows/3,
     vision_gate/2,
     video_gate/2,
     record_failover_row/3,
@@ -1070,8 +1072,20 @@ code_or_null(_) -> null.
 classify_client_error(Route, Code, Message) ->
     Codes = janus_catalog:entitlement_codes(),
     Provider = janus_http_proxy:route_provider_name(Route),
-    Rows = maps:get(Provider, Codes, []),
-    classify_with_rows(Rows, Code, Message).
+    classify_with_rows(entitlement_rows_for(Provider, Codes), Code, Message).
+
+%% Provider-specific rows first, then the rows that apply to EVERY
+%% provider (`provider = ''`). The dashboard classifier already treats
+%% an empty provider as shared; the gateway used to ignore those rows
+%% outright, so a global "product is not activated" rule never fired
+%% here — the error stayed `unclassified`, no key failover happened and
+%% no deny evidence was ever learned (live 2026-12-03: 660 dashscope
+%% rows). An unnamed provider is the shared set itself, not shared twice.
+-spec entitlement_rows_for(binary(), #{binary() => [map()]}) -> [map()].
+entitlement_rows_for(<<>>, Codes) ->
+    maps:get(<<>>, Codes, []);
+entitlement_rows_for(Provider, Codes) ->
+    maps:get(Provider, Codes, []) ++ maps:get(<<>>, Codes, []).
 
 classify_with_rows([], _Code, _Message) ->
     unclassified;
@@ -1090,8 +1104,12 @@ classify_with_rows([Row | Rest], Code, Message) ->
     end.
 
 regex_matches(Pattern, Subject) when is_binary(Pattern), is_binary(Subject), Subject =/= <<>> ->
+    %% The dashboard compiles every keyword with IGNORECASE
+    %% (entitlement_class.load_codes); the retry-time classifier must read
+    %% the same rules the same way or a shared rule fires in one place and
+    %% not the other.
     try
-        re:run(Subject, Pattern, [{capture, none}]) =:= match
+        re:run(Subject, Pattern, [{capture, none}, caseless]) =:= match
     catch
         _:_ -> false
     end;
