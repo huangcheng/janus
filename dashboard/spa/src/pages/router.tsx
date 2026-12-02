@@ -200,14 +200,21 @@ function RetiredBadge() {
 export type InputScope = "text" | "images" | "video"
 
 /** One control for the one fact an operator knows about a binding: how
- *  far input can go on THIS leg. Images and video are not the same
- *  ability — GPT-4o, Claude and the VL models without video take pictures
- *  but not a `video_url` part — so a vision-only leg must never be marked
- *  video, or video requests would route to it and die mid-stream. Three
- *  states keep that honest while staying one decision: `text` leaves the
- *  binding's video flag off, `images` turns on the model-level Vision
- *  capability, `video` does both and flags the leg. The model-level flag
- *  is only ever turned ON here (its own checkbox turns it off). */
+ *  far input can go on THIS leg. The three levels are STRICTLY NESTED —
+ *  video understanding decodes frames and runs image understanding, so a
+ *  video-capable provider always takes still images; the reverse is not
+ *  true (GPT-4o, Claude and the VL models without video take pictures but
+ *  not a `video_url` part). That makes it a monotonic scale, hence a
+ *  slider rather than independent checkboxes: `text` leaves the binding's
+ *  video flag off, `images` turns on the model-level Vision capability,
+ *  `video` does both and flags the leg. The model-level flag is only ever
+ *  turned ON here (its own checkbox turns it off). */
+const INPUT_SCOPES: [InputScope, string][] = [
+  ["text", "Text"],
+  ["images", "Images"],
+  ["video", "Images & video"],
+]
+
 function InputScopeControl({
   scope,
   onChange,
@@ -217,27 +224,40 @@ function InputScopeControl({
   onChange: (s: InputScope) => void
   idPrefix: string
 }) {
-  const options: [InputScope, string][] = [
-    ["text", "Text"],
-    ["images", "Images"],
-    ["video", "Images & video"],
-  ]
+  const idx = Math.max(
+    0,
+    INPUT_SCOPES.findIndex(([v]) => v === scope),
+  )
   return (
-    <div className="flex gap-1.5" role="radiogroup" aria-label="Input this binding accepts">
-      {options.map(([value, label]) => (
-        <Button
-          key={value}
-          id={`${idPrefix}-${value}`}
-          type="button"
-          size="xs"
-          variant={scope === value ? "secondary" : "outline"}
-          role="radio"
-          aria-checked={scope === value}
-          onClick={() => onChange(value)}
-        >
-          {label}
-        </Button>
-      ))}
+    <div className="flex flex-col gap-1.5">
+      <input
+        id={`${idPrefix}-slider`}
+        type="range"
+        min={0}
+        max={2}
+        step={1}
+        value={idx}
+        aria-label="Input this binding accepts"
+        aria-valuetext={INPUT_SCOPES[idx][1]}
+        className="h-1.5 w-56 cursor-pointer accent-foreground"
+        onChange={(e) => onChange(INPUT_SCOPES[Number(e.target.value)][0])}
+      />
+      <div className="flex w-56 justify-between">
+        {INPUT_SCOPES.map(([value, label], i) => (
+          <button
+            key={value}
+            id={`${idPrefix}-${value}`}
+            type="button"
+            onClick={() => onChange(value)}
+            className={
+              "text-[11px] " +
+              (i === idx ? "font-medium text-foreground" : "text-muted-foreground hover:text-foreground")
+            }
+          >
+            {label}
+          </button>
+        ))}
+      </div>
     </div>
   )
 }
@@ -1147,11 +1167,12 @@ function TuneDialog({
               }}
             />
             <FieldDescription>
-              Images and video are abilities of the provider behind this leg. An image-only
-              provider (GPT-4o, Claude, VL models without video) must stay on{" "}
-              <span className="font-medium">Images</span>: a video-carrying request is routed only
-              to legs marked <span className="font-medium">Images &amp; video</span>, and marking
-              a vision-only leg as video would fail mid-stream.
+              One scale, each stop including the one before it: a video-capable provider always
+              takes still images too, but not the reverse. Keep an image-only provider (GPT-4o,
+              Claude, VL models without video) on <span className="font-medium">Images</span> —
+              a video-carrying request is routed only to legs at{" "}
+              <span className="font-medium">Images &amp; video</span>, and marking a vision-only
+              leg as video would fail mid-stream.
             </FieldDescription>
           </Field>
           <Field>
@@ -1342,10 +1363,11 @@ function BindModal({
               }}
             />
             <FieldDescription>
-              Images and video are abilities of the provider behind this binding. Keep an
-              image-only provider (GPT-4o, Claude, VL models without video) on{" "}
-              <span className="font-medium">Images</span>; video-carrying requests route only to
-              legs marked <span className="font-medium">Images &amp; video</span>.
+              One scale, each stop including the one before it: a video-capable provider always
+              takes still images too, but not the reverse. Keep an image-only provider (GPT-4o,
+              Claude, VL models without video) on <span className="font-medium">Images</span>;
+              video-carrying requests route only to legs at{" "}
+              <span className="font-medium">Images &amp; video</span>.
             </FieldDescription>
           </Field>
           {name && (
