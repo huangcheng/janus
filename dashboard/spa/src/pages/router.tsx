@@ -78,12 +78,20 @@ function upstreamLabel(upstream: string | null, publicName: string) {
  *  key). Only vision gates janus-auto routing today; the rest are
  *  recorded for future capability-aware routing. Shared by the bind
  *  modal (create-time) and the tune dialog (edit existing). */
+// Model-level capability flags. Only the first two are load-bearing:
+// `vision` gates routing (janus_catalog:vision_capable/1, failover) and
+// `tools` is read by the auto tier. `reasoning` is informational — effort
+// and thinking are request-level pass-through and nothing reads this flag.
+// Dropped 2026-12-02: `file_input` ("File input (PDF)") — the Files API is
+// gateway-side (file_id → extracted text), so every text model takes a PDF
+// and the flag encoded no distinction; `image_gen` — image models are
+// designated by the `modality` setting the image endpoints actually read,
+// so a second flag could only contradict it. Video is per binding, not
+// here.
 const MODEL_CAPS: [string, string][] = [
-  ["vision", "Vision (images)"],
-  ["reasoning", "Reasoning"],
-  ["tools", "Tool calling"],
-  ["file_input", "File input (PDF)"],
-  ["image_gen", "Image generation"],
+  ["vision", "Vision (images) — gates routing"],
+  ["tools", "Tool calling — gates the auto tier"],
+  ["reasoning", "Reasoning — informational"],
 ]
 
 export type ModelLimits = { context_length?: number | null; max_output_tokens?: number | null }
@@ -1074,8 +1082,9 @@ function TuneDialog({
             <FieldDescription>
               Flags apply to <span className="font-mono">{row.model.name}</span> (the public
               name the janus-auto walk routes by), not to this one binding.{" "}
-              <span className="font-medium">Vision</span> gates janus-auto routing; video input
-              is a per-binding switch below.
+              <span className="font-medium">Vision</span> and{" "}
+              <span className="font-medium">tool calling</span> gate routing; reasoning is
+              informational. Video input is a per-binding switch below.
             </FieldDescription>
           </Field>
           <Field>
@@ -1256,9 +1265,9 @@ function BindModal({
                 ))}
               </div>
               <FieldDescription>
-                Only <span className="font-medium">Vision</span> gates janus-auto routing (image
-                requests). Video input is a per-binding switch below; the rest are recorded for
-                future capability-aware routing.
+                <span className="font-medium">Vision</span> gates janus-auto routing (image
+                requests) and <span className="font-medium">tool calling</span> gates the auto
+                tier; reasoning is informational only. Video input is a per-binding switch below.
               </FieldDescription>
             </Field>
           )}
