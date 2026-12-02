@@ -397,7 +397,14 @@ type DeadBinding = {
   last_ts: number
   last_status: number
   last_detail: string | null
-  kind: "not_activated" | "model_not_found" | "auth" | "rejected"
+  source: "usage" | "entitlement"
+  kind:
+    | "not_activated"
+    | "model_not_found"
+    | "auth"
+    | "rejected"
+    | "no_entitled_key"
+    | "all_keys_broken"
 }
 
 const DEAD_KIND_LABEL: Record<DeadBinding["kind"], string> = {
@@ -405,15 +412,19 @@ const DEAD_KIND_LABEL: Record<DeadBinding["kind"], string> = {
   model_not_found: "model not found",
   auth: "auth rejected",
   rejected: "upstream rejects",
+  no_entitled_key: "no entitled key",
+  all_keys_broken: "all keys broken",
 }
 
-/** Enabled bindings whose recent upstream results are failures ONLY.
+/** Enabled bindings that cannot serve, from two independent sources.
  *
- *  A listing that was enabled but never activated (DashScope: "The
- *  product is not activated") or whose upstream model id is gone still
- *  has a working sibling leg, so the public name looks healthy while
- *  every request landing on this leg pays a failed attempt. The card is
- *  the operator's one glance at that, with the disable it implies.
+ *  Entitlement: every enabled key carries a fresh deny/balance/broken row
+ *  for this listing (one entitled key keeps it off the list — the
+ *  multi-key rule). Usage: every recent terminal result failed with a 4xx
+ *  that means the listing itself is unusable. Either way the public name
+ *  may still serve through a sibling leg, so nothing looks broken while
+ *  every request landing here pays a failed attempt. The card is the
+ *  operator's one glance at that, with the disable it implies.
  *  429 / 5xx / content-filter 400s are excluded server-side — those are
  *  transient or the caller's fault, not a dead listing. */
 function DeadBindingsCard({ onChanged }: { onChanged: () => void }) {
@@ -446,8 +457,9 @@ function DeadBindingsCard({ onChanged }: { onChanged: () => void }) {
       <CardHeader className="border-b bg-destructive/5">
         <CardTitle>Dead listings</CardTitle>
         <CardDescription>
-          Enabled bindings whose recent upstream results are all failures that mean the listing
-          itself is unusable. Rate limits, provider 5xx and content filters are excluded.
+          Enabled bindings that cannot serve: every entitled key is denied, or recent upstream
+          results are all failures that mean the listing itself is unusable. One healthy key keeps
+          a binding off this list; rate limits, provider 5xx and content filters are excluded.
         </CardDescription>
       </CardHeader>
       <CardContent className="px-0">
@@ -469,13 +481,18 @@ function DeadBindingsCard({ onChanged }: { onChanged: () => void }) {
                     <span className="font-medium">{b.model}</span>
                     <span className="text-muted-foreground"> → {b.provider}</span>
                     <div className="text-xs text-muted-foreground">
-                      {b.upstream_model_id ?? b.model} · {b.n} failed
-                      {b.n === 1 ? " try" : " tries"} ·{" "}
-                      {new Date(b.last_ts * 1000).toLocaleString()}
+                      {b.upstream_model_id ?? b.model} ·{" "}
+                      {b.source === "entitlement"
+                        ? `${b.n} blocked key${b.n === 1 ? "" : "s"} · evidence ${new Date(b.last_ts * 1000).toLocaleString()}`
+                        : `${b.n} failed ${b.n === 1 ? "try" : "tries"} · ${new Date(b.last_ts * 1000).toLocaleString()}`}
                     </div>
                   </TableCell>
                   <TableCell>
-                    <Badge variant={b.kind === "rejected" || b.kind === "auth" ? "warning" : "danger"}>
+                    <Badge
+                      variant={
+                        b.kind === "rejected" || b.kind === "auth" ? "warning" : "danger"
+                      }
+                    >
                       {DEAD_KIND_LABEL[b.kind]}
                     </Badge>
                   </TableCell>

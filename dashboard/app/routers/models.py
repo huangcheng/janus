@@ -103,18 +103,21 @@ async def dead_bindings(
     min_failures: int = Query(3, ge=2, le=50),
     user: dict = Depends(require_auth),
 ):
-    """Enabled bindings whose recent upstream results are failures ONLY.
+    """Bindings that cannot serve, from the two independent sources.
 
-    The 2026-11/12 case this exists for: a listing enabled but never
-    activated on the provider account (DashScope returns 400 "The product
-    is not activated") or an upstream model id that no longer exists. The
-    name still serves through its other legs, so nothing looks broken —
-    but every request that lands on this leg pays a failed attempt. The
-    card in the Router page turns that into one visible row and one click.
+    Usage evidence: enabled bindings whose recent upstream results are
+    failures ONLY — a listing enabled but never activated (DashScope 400
+    "The product is not activated") or an upstream model id that no longer
+    exists. The public name still serves through its other legs, so
+    nothing looks broken, but every request landing on this leg pays a
+    failed attempt. Deliberately narrow: 429 is a rate limit, 5xx a
+    provider blip, `data_inspection_failed` the caller's content.
 
-    Deliberately narrow: a 429 is a rate limit, 5xx is a provider blip,
-    and `data_inspection_failed` is the caller's content — none of those
-    mean the listing is dead.
+    Entitlement evidence (multi-key): a binding whose EVERY enabled key
+    carries a fresh deny/balance/broken row for this listing. One healthy
+    key keeps it off the list — that is the whole point of counting per
+    key. Fresh = the same TTL the gateway's carrier enforces (deny/broken
+    24 h, balance 1 h); stale or missing evidence never hides anything.
     """
     since = int(time.time()) - hours * 3600
     rows = await database.fetch(
@@ -141,11 +144,104 @@ async def dead_bindings(
         since,
         min_failures,
     )
+    unentitled = await _unentitled_bindings()
+    taken = {(r["model_id"], r["provider_id"]) for r in unentitled}
     return {
-        "bindings": [
-            dict(r) | {"kind": _dead_kind(r["last_status"], r["last_detail"])} for r in rows
+        "bindings": unentitled
+        + [
+            dict(r) | {"kind": _dead_kind(r["last_status"], r["last_detail"]), "source": "usage"}
+            for r in rows
+            if (r["model_id"], r["provider_id"]) not in taken
         ]
     }
+
+
+async def _unentitled_bindings() -> list[dict]:
+    """Bindings with zero eligible keys — the multi-key aggregation.
+
+    A key is eligible unless it carries a FRESH deny/balance/broken row for
+    THIS listing — or a fresh key-level `__key__` mark, which the gateway
+    applies to every listing and which outranks listing marks. Absence of a
+    row is eligibility, matching the gateway's carrier convention. A binding
+    appears only when every enabled key is excluded, so one entitled key
+    keeps it off the list.
+    """
+    rows = await database.fetch(
+        """
+        WITH key_state AS (
+            SELECT r.model_id, r.provider_id,
+                   EXISTS (
+                       SELECT 1 FROM key_entitlements ke
+                       WHERE ke.provider_key_id = pk.id
+                         AND ke.model_name IN (COALESCE(r.upstream_model_id, m.name), '__key__')
+                         AND ((ke.status = 'deny'
+                               AND ke.checked_at > NOW() - INTERVAL '24 hours')
+                           OR (ke.status = 'balance'
+                               AND ke.checked_at > NOW() - INTERVAL '1 hour'))
+                   ) AS denied,
+                   EXISTS (
+                       SELECT 1 FROM key_entitlements ke
+                       WHERE ke.provider_key_id = pk.id
+                         AND ke.model_name IN (COALESCE(r.upstream_model_id, m.name), '__key__')
+                         AND ke.status = 'broken'
+                         AND ke.checked_at > NOW() - INTERVAL '24 hours'
+                   ) AS broken
+            FROM model_routes r
+            JOIN models m ON m.id = r.model_id AND m.enabled = 1
+            JOIN provider_keys pk ON pk.provider_id = r.provider_id AND pk.enabled = 1
+            WHERE r.enabled = 1
+        ), agg AS (
+            SELECT model_id, provider_id,
+                   count(*) FILTER (WHERE NOT denied AND NOT broken) AS eligible_keys,
+                   count(*) FILTER (WHERE denied) AS denied_keys,
+                   count(*) FILTER (WHERE broken) AS broken_keys
+            FROM key_state GROUP BY 1, 2
+        )
+        SELECT m.id AS model_id, m.name AS model, p.id AS provider_id,
+               p.name AS provider, r.upstream_model_id,
+               a.eligible_keys, a.denied_keys, a.broken_keys,
+               ev.status AS last_evidence, ev.http_status AS last_http_status,
+               ev.error_code AS last_code,
+               extract(epoch FROM ev.checked_at)::bigint AS last_ts
+        FROM agg a
+        JOIN model_routes r ON r.model_id = a.model_id AND r.provider_id = a.provider_id
+                           AND r.enabled = 1
+        JOIN models m ON m.id = a.model_id
+        JOIN providers p ON p.id = a.provider_id
+        LEFT JOIN LATERAL (
+            SELECT ke.status, ke.http_status, ke.error_code, ke.checked_at
+            FROM key_entitlements ke
+            WHERE ke.provider_key_id IN (
+                      SELECT id FROM provider_keys WHERE provider_id = a.provider_id)
+              AND ke.model_name IN (COALESCE(r.upstream_model_id, m.name), '__key__')
+            ORDER BY ke.checked_at DESC
+            LIMIT 1
+        ) ev ON TRUE
+        WHERE a.eligible_keys = 0 AND a.denied_keys + a.broken_keys > 0
+        ORDER BY a.denied_keys DESC, a.broken_keys DESC
+        """
+    )
+    out = []
+    for r in rows:
+        denied, broken = int(r["denied_keys"]), int(r["broken_keys"])
+        evidence = " · ".join(x for x in (r["last_evidence"], r["last_code"]) if x)
+        out.append(
+            {
+                "model_id": r["model_id"],
+                "provider_id": r["provider_id"],
+                "model": r["model"],
+                "provider": r["provider"],
+                "upstream_model_id": r["upstream_model_id"],
+                "n": denied + broken,
+                "last_ts": int(r["last_ts"] or 0),
+                "last_status": int(r["last_http_status"] or 0),
+                "last_code": r["last_code"],
+                "last_detail": evidence or None,
+                "kind": "all_keys_broken" if denied == 0 else "no_entitled_key",
+                "source": "entitlement",
+            }
+        )
+    return out
 
 
 _DEAD_PATTERNS = (
