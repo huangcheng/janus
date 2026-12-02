@@ -89,7 +89,7 @@ function upstreamLabel(upstream: string | null, publicName: string) {
 // so a second flag could only contradict it. Video is per binding, not
 // here.
 const MODEL_CAPS: [string, string][] = [
-  ["vision", "Vision (images & video) — gates routing"],
+  ["vision", "Vision (images) — gates routing"],
   ["tools", "Tool calling — gates the auto tier"],
   ["reasoning", "Reasoning — informational"],
 ]
@@ -197,18 +197,60 @@ function RetiredBadge() {
   )
 }
 
-/** Per-BINDING vision flag. Images and video are one capability in the
- *  UI (every provider that takes images takes the chat `video_url` part
- *  too), but on the wire they gate differently: image requests degrade
- *  across legs, while a `video_url` part passes through byte-identical and
- *  must land on a leg whose provider takes video — so the flag is stored
- *  per leg (model_routes.video_input) and the badge shows which legs of a
- *  combined model can carry vision input. */
+export type InputScope = "text" | "images" | "video"
+
+/** One control for the one fact an operator knows about a binding: how
+ *  far input can go on THIS leg. Images and video are not the same
+ *  ability — GPT-4o, Claude and the VL models without video take pictures
+ *  but not a `video_url` part — so a vision-only leg must never be marked
+ *  video, or video requests would route to it and die mid-stream. Three
+ *  states keep that honest while staying one decision: `text` leaves the
+ *  binding's video flag off, `images` turns on the model-level Vision
+ *  capability, `video` does both and flags the leg. The model-level flag
+ *  is only ever turned ON here (its own checkbox turns it off). */
+function InputScopeControl({
+  scope,
+  onChange,
+  idPrefix,
+}: {
+  scope: InputScope
+  onChange: (s: InputScope) => void
+  idPrefix: string
+}) {
+  const options: [InputScope, string][] = [
+    ["text", "Text"],
+    ["images", "Images"],
+    ["video", "Images & video"],
+  ]
+  return (
+    <div className="flex gap-1.5" role="radiogroup" aria-label="Input this binding accepts">
+      {options.map(([value, label]) => (
+        <Button
+          key={value}
+          id={`${idPrefix}-${value}`}
+          type="button"
+          size="xs"
+          variant={scope === value ? "secondary" : "outline"}
+          role="radio"
+          aria-checked={scope === value}
+          onClick={() => onChange(value)}
+        >
+          {label}
+        </Button>
+      ))}
+    </div>
+  )
+}
+
+/** Per-BINDING video flag (model_routes.video_input): the chat `video_url`
+ *  part passes through byte-identical and must land on a leg whose provider
+ *  takes video, so the badge shows which legs of a combined model can carry
+ *  it. Image-only legs carry no badge — vision is a model-level flag. */
 function VideoBadge() {
   return (
-    <Tooltip content="Vision: this binding accepts images and the chat `video_url` part (for a local video, upload it with purpose=video and pass the signed url). Image- and video-carrying requests can route here.">
+    <Tooltip content="Video input: this binding accepts the chat `video_url` part (for a local video, upload it with purpose=video and pass the signed url). Video-carrying requests are routed only to flagged bindings.">
       <Badge variant="success" className="cursor-help text-[11px]">
-        vision
+        video
       </Badge>
     </Tooltip>
   )
@@ -379,9 +421,9 @@ export function RouterPage() {
   const unbound = useMemo(() => models.filter((m) => m.routes.length === 0), [models])
 
   const [rowFilter, setRowFilter] = useState("")
-  // "Vision only": bindings whose leg carries the vision flag (images and
-  // video). The question this answers is "which legs can take image or
-  // video input right now", so it filters the binding rows, not the names.
+  // "Video input only": bindings whose leg is flagged video_input. The
+  // question this answers is "which legs can take a video_url right now",
+  // so it filters the binding rows, not the model names.
   const [videoOnly, setVideoOnly] = useState(false)
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(20)
@@ -560,14 +602,14 @@ export function RouterPage() {
             </div>
             <label className="flex cursor-pointer items-center gap-1.5 text-xs whitespace-nowrap">
               <Checkbox
-                aria-label="Show only vision-capable bindings (images & video)"
+                aria-label="Show only video-capable bindings"
                 checked={videoOnly}
                 onCheckedChange={(v) => {
                   setVideoOnly(v === true)
                   setPage(1)
                 }}
               />
-              Vision (images & video)
+              Video input
             </label>
             <Button size="sm" onClick={() => setBindOpen(true)}>
               <Plus />
@@ -988,6 +1030,11 @@ function TuneDialog({
 }) {
   const [weight, setWeight] = useState(row.route.weight)
   const [priority, setPriority] = useState(row.route.priority)
+  // Input scope of THIS binding. Starts from the per-leg video flag; once
+  // the model's caps load, an unflagged leg under a vision model reads as
+  // "images" (until the operator touches the control).
+  const [scope, setScope] = useState<InputScope>(row.route.video_input === true ? "video" : "text")
+  const [scopeTouched, setScopeTouched] = useState(false)
   const [caps, setCaps] = useState<Record<string, boolean>>({})
   const [capsLoaded, setCapsLoaded] = useState<Record<string, boolean>>({})
   const [limits, setLimits] = useState<ModelLimits>({})
@@ -999,6 +1046,10 @@ function TuneDialog({
         const cur = r.capabilities?.[name] ?? {}
         setCaps(cur)
         setCapsLoaded(cur)
+        // An unflagged leg under a vision model reads as "images" — the
+        // per-leg video flag is the only thing that distinguishes the two.
+        if (row.route.video_input !== true && cur.vision === true)
+          setScope((prev) => (prev === "text" && !scopeTouched ? "images" : prev))
       })
       .catch(() => {})
   }, [name])
@@ -1081,10 +1132,26 @@ function TuneDialog({
               name the janus-auto walk routes by), not to this one binding.{" "}
               <span className="font-medium">Vision</span> and{" "}
               <span className="font-medium">tool calling</span> gate routing; reasoning is
-              informational.{" "}
-              <span className="font-medium">Vision</span> covers images and video: it is also
-              saved on THIS binding, and image- and video-carrying requests route only to
-              bindings that carry it.
+              informational. The input scope of THIS binding is set below.
+            </FieldDescription>
+          </Field>
+          <Field>
+            <FieldLabel>This binding accepts</FieldLabel>
+            <InputScopeControl
+              scope={scope}
+              idPrefix="tune-scope"
+              onChange={(next) => {
+                setScopeTouched(true)
+                setScope(next)
+                if (next !== "text" && caps.vision !== true) setCaps({ ...caps, vision: true })
+              }}
+            />
+            <FieldDescription>
+              Images and video are abilities of the provider behind this leg. An image-only
+              provider (GPT-4o, Claude, VL models without video) must stay on{" "}
+              <span className="font-medium">Images</span>: a video-carrying request is routed only
+              to legs marked <span className="font-medium">Images &amp; video</span>, and marking
+              a vision-only leg as video would fail mid-stream.
             </FieldDescription>
           </Field>
           <Field>
@@ -1109,13 +1176,13 @@ function TuneDialog({
                 priority,
                 capsDirty ? caps : null,
                 limitsDirty ? limits : null,
-                // The binding's vision/video flag follows the model-level
-                // Vision box (one concept in the UI, two stores underneath).
-                // Only when the caps actually loaded — an empty map from a
-                // failed read must never unflag the leg.
-                Object.keys(capsLoaded).length > 0 &&
-                (caps.vision === true) !== (row.route.video_input === true)
-                  ? caps.vision === true
+                // The per-leg video flag follows the input scope control.
+                // Only once the caps loaded — an empty map from a failed
+                // read must never unflag a leg the operator did not touch.
+                Object.keys(capsLoaded).length > 0 || scopeTouched
+                  ? (scope === "video") !== (row.route.video_input === true)
+                    ? scope === "video"
+                    : null
                   : null,
               )
             }
@@ -1147,6 +1214,9 @@ function BindModal({
 }) {
   const [publicName, setPublicName] = useState("")
   const [picked, setPicked] = useState<string | null>(null)
+  // Input scope of the binding being created: an existing vision model
+  // defaults to "images", a new name to "text".
+  const [scope, setScope] = useState<InputScope>("text")
   // Capability flags live on the public name (the janus-auto walk routes
   // by name). Loaded once for the whole override map; edited flags are
   // merged per name by PUT /api/settings/model-capabilities.
@@ -1178,6 +1248,8 @@ function BindModal({
     }) !== JSON.stringify({ context_length: null, max_output_tokens: null, ...limits })
   useEffect(() => {
     setCaps(capMap[name] ?? {})
+    // A vision model's new binding starts at "images"; a new name at "text".
+    setScope(capMap[name]?.vision === true ? "images" : "text")
   }, [name, capMap])
   useEffect(() => {
     setLimits(limitsLoaded[name] ?? {})
@@ -1253,14 +1325,29 @@ function BindModal({
                 ))}
               </div>
               <FieldDescription>
-                <span className="font-medium">Vision</span> covers images and video: it
-                gates janus-auto routing and is saved on this binding too, so image- and
-                video-carrying requests route only to bindings that carry it.{" "}
-                <span className="font-medium">Tool calling</span> gates the auto tier; reasoning
-                is informational only.
+                <span className="font-medium">Vision</span> (images) and{" "}
+                <span className="font-medium">tool calling</span> gate routing; reasoning is
+                informational only. The input scope of the new binding is set below.
               </FieldDescription>
             </Field>
           )}
+          <Field>
+            <FieldLabel>This binding accepts</FieldLabel>
+            <InputScopeControl
+              scope={scope}
+              idPrefix="bind-scope"
+              onChange={(next) => {
+                setScope(next)
+                if (next !== "text" && caps.vision !== true) setCaps({ ...caps, vision: true })
+              }}
+            />
+            <FieldDescription>
+              Images and video are abilities of the provider behind this binding. Keep an
+              image-only provider (GPT-4o, Claude, VL models without video) on{" "}
+              <span className="font-medium">Images</span>; video-carrying requests route only to
+              legs marked <span className="font-medium">Images &amp; video</span>.
+            </FieldDescription>
+          </Field>
           {name && (
             <Field>
               <FieldLabel>Token limits (curated)</FieldLabel>
@@ -1285,7 +1372,7 @@ function BindModal({
                 choice,
                 capsDirty ? caps : null,
                 limitsDirty ? limits : null,
-                caps.vision === true,
+                scope === "video",
               )
             }
           >
