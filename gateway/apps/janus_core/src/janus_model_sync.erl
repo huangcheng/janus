@@ -32,6 +32,7 @@
 
 -export([start_link/0]).
 -export([sync_now/0, status/0, set_interval/1, interval/0, unique_violation/1]).
+-export([merge_key_catalogues/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 
 -define(SERVER, ?MODULE).
@@ -41,16 +42,27 @@
 %% enough for a server that closed the body early to serve the next
 %% request, and short enough that a pass cannot stall on it.
 -define(RETRY_BACKOFF_MS, 500).
-%% Retries are only started while the pass is younger than this: an
-%% unhealthy endpoint fails fast, so the bound keeps the retry from
-%% doubling the worst case of an already-slow pass (review risk note).
--define(RETRY_WINDOW_MS, 60_000).
 %% One re-check when init/1 finds the catalog snapshot still cold
 %% (janus_config publishes right after this child starts).
 -define(CATCHUP_RECHECK_MS, 5_000).
 %% DashScope native ``/api/v1/models`` pagination (control-plane catalog).
 -define(DASHSCOPE_PAGE_SIZE, 100).
 -define(DASHSCOPE_MAX_PAGES, 50).
+%% A provider's catalogue is per KEY — two keys on one provider can see
+%% different sets — so the pass unions every enabled key's answer. It is
+%% never the first key alone (that hides models only another key can
+%% reach) and never an intersection (that hides models a key can reach).
+%% Bounded, so a provider with many keys cannot turn one pass into a
+%% catalogue storm; keys past the bound are logged, not silently dropped.
+-define(MAX_SYNC_KEYS, 8).
+-define(KEY_FETCH_SPACING_MS, 150).
+%% Wall-clock bound for one provider's key union. Each key's fetch can
+%% take up to two 15 s HTTP timeouts plus the retry backoff, and a
+%% DashScope catalogue walks pages, so the bound is a DEADLINE shared by
+%% every key of the provider — enforced before a key starts and inside
+%% the pagination walk, not only between keys. The real ceiling is the
+%% budget plus one in-flight HTTP call.
+-define(KEY_UNION_BUDGET_MS, 30_000).
 
 -record(state, {
     timer_ref :: reference() | undefined,
@@ -205,12 +217,10 @@ do_sync() ->
     end.
 
 do_sync_providers(Started, Providers) ->
-    %% Transient-failure retries stay inside the early part of the pass.
-    RetryUntil = Started + ?RETRY_WINDOW_MS,
     PerProvider =
         lists:foldl(
             fun({Id, Name}, Acc) ->
-                [{Name, sync_provider(Id, Name, RetryUntil)} | Acc]
+                [{Name, sync_provider(Id, Name)} | Acc]
             end,
             [],
             Providers
@@ -259,8 +269,8 @@ do_sync_providers(Started, Providers) ->
 %% A provider that is disabled or absent from the config snapshot is a
 %% SKIP, not a failure: a name that can never succeed must not keep the
 %% whole task red forever.
-sync_provider(ProviderId, Name, RetryUntil) ->
-    case fetch_provider_models(ProviderId, Name, RetryUntil) of
+sync_provider(ProviderId, Name) ->
+    case fetch_provider_models(ProviderId, Name) of
         {ok, Ctx, Names} when is_list(Names) ->
             {Added, UpsertErrs} = lists:foldl(
                 fun(N, {A, E}) ->
@@ -299,7 +309,7 @@ sync_provider(ProviderId, Name, RetryUntil) ->
             #{added => 0, seen => 0, error => Failure}
     end.
 
-fetch_provider_models(ProviderId, Name, RetryUntil) ->
+fetch_provider_models(ProviderId, Name) ->
     try
         case janus_catalog:lookup_provider(ProviderId) of
             {ok, #{base_url := Base0, enabled := true}} ->
@@ -307,22 +317,29 @@ fetch_provider_models(ProviderId, Name, RetryUntil) ->
                 case
                     [K || K <- janus_catalog:provider_keys(ProviderId), maps:get(enabled, K, true)]
                 of
-                    [#{secret_ref := Ref} | _] ->
-                        {ok, Token} = janus_secrets:decrypt(
-                            case Ref of
-                                {_, Cipher} -> Cipher;
-                                C -> C
-                            end
-                        ),
-                        Base = binary_to_list(Base0),
-                        case fetch_model_names(Base, Token, RetryUntil) of
-                            {ok, Models} -> {ok, Ctx, Models};
-                            {error, Detail} -> {error, provider_failure(Ctx, Detail)}
-                        end;
                     [] ->
                         %% Enabled but no usable key: a config problem, so a
                         %% failure — classed and named all the same.
-                        {error, provider_failure(Ctx, no_keys)}
+                        {error, provider_failure(Ctx, no_keys)};
+                    Keys ->
+                        Base = binary_to_list(Base0),
+                        Results = fetch_key_catalogues(Base, Keys),
+                        case merge_key_catalogues(Results) of
+                            {ok, Models} ->
+                                {ok, Ctx, Models};
+                            {error, Failures} ->
+                                %% Every key refused. The first failure
+                                %% carries the class the operator triages on;
+                                %% the log names each key so a single bad
+                                %% key is not mistaken for a dead provider.
+                                logger:warning(#{
+                                    what => janus_model_sync_all_keys_failed,
+                                    provider_id => ProviderId,
+                                    keys => [Kid || {Kid, _} <- Failures],
+                                    reasons => [Detail || {_, Detail} <- Failures]
+                                }),
+                                {error, provider_failure(Ctx, first_failure(Failures))}
+                        end
                 end;
             {ok, #{enabled := false}} ->
                 {skip, disabled, #{provider => Name, provider_id => ProviderId}};
@@ -347,6 +364,116 @@ fetch_provider_models(ProviderId, Name, RetryUntil) ->
                     {fetch_crashed, Reason}
                 )}
     end.
+
+%% One `/models` call per enabled key, bounded and spaced on the
+%% union's own deadline. A key that cannot be decrypted or whose call
+%% fails is reported and skipped — it must not decide what the OTHER
+%% keys may see.
+fetch_key_catalogues(Base, Keys) ->
+    Keys1 =
+        case length(Keys) > ?MAX_SYNC_KEYS of
+            true ->
+                logger:warning(#{
+                    what => janus_model_sync_keys_truncated,
+                    total => length(Keys),
+                    probed => ?MAX_SYNC_KEYS
+                }),
+                lists:sublist(Keys, ?MAX_SYNC_KEYS);
+            false ->
+                Keys
+        end,
+    fetch_key_catalogues(Base, Keys1, [], erlang:system_time(millisecond)).
+
+fetch_key_catalogues(_Base, [], Acc, _Started) ->
+    lists:reverse(Acc);
+fetch_key_catalogues(Base, [K | Rest], Acc, Started) ->
+    case erlang:system_time(millisecond) - Started > ?KEY_UNION_BUDGET_MS of
+        true ->
+            logger:info(#{
+                what => janus_model_sync_keys_skipped,
+                skipped => 1 + length(Rest),
+                budget_ms => ?KEY_UNION_BUDGET_MS
+            }),
+            lists:reverse(Acc);
+        false ->
+            Kid = maps:get(id, K, undefined),
+            %% One deadline for the whole key union. It is deliberately NOT
+            %% `min(RetryUntil, …)`: RetryUntil is the PASS-wide retry
+            %% window and providers sync sequentially, so for a provider
+            %% late in the pass it can already be in the past — reusing it
+            %% would abort page 1 before any fetch and report an empty
+            %% catalogue as a success.
+            Deadline = Started + ?KEY_UNION_BUDGET_MS,
+            Result =
+                case key_token(K) of
+                    {ok, Token} ->
+                        case fetch_model_names(Base, Token, Deadline) of
+                            {ok, Models} -> {Kid, {ok, Models}};
+                            {error, Detail} -> {Kid, {error, Detail}}
+                        end;
+                    {error, Detail} ->
+                        {Kid, {error, Detail}}
+                end,
+            case Result of
+                {_, {ok, _}} ->
+                    ok;
+                {_, {error, KeyFailure}} ->
+                    logger:info(#{
+                        what => janus_model_sync_key_failed,
+                        key_id => Kid,
+                        class => failure_class(KeyFailure),
+                        reason => detail_of(KeyFailure)
+                    })
+            end,
+            case Rest of
+                [] -> ok;
+                _ -> timer:sleep(?KEY_FETCH_SPACING_MS)
+            end,
+            fetch_key_catalogues(Base, Rest, [Result | Acc], Started)
+    end.
+
+key_token(#{secret_ref := Ref}) ->
+    %% decrypt/1 already answers {ok, Plain} | {error, Reason}; wrapping
+    %% it again would hand the fetch a nested tuple as the bearer token.
+    try
+        janus_secrets:decrypt(
+            case Ref of
+                {_, Cipher} -> Cipher;
+                C -> C
+            end
+        )
+    catch
+        Class:Reason ->
+            {error, {key_decrypt_failed, {Class, Reason}}}
+    end;
+key_token(_) ->
+    {error, {key_decrypt_failed, missing_secret_ref}}.
+
+%% Union of every key's catalogue. One succeeding key is enough — a
+%% provider is not "failed" because its first key is misconfigured.
+%% `ok` lists are deduplicated and sorted so the upsert order is stable.
+%% When nothing succeeded the per-key failures are returned in key order.
+-spec merge_key_catalogues([{term(), {ok, [binary()]} | {error, term()}}]) ->
+    {ok, [binary()]} | {error, [{term(), term()}]}.
+merge_key_catalogues(Results) ->
+    {OkLists, Failures} =
+        lists:foldl(
+            fun
+                ({_, {ok, Models}}, {Ok, Fail}) -> {[Models | Ok], Fail};
+                ({Kid, {error, Detail}}, {Ok, Fail}) -> {Ok, [{Kid, Detail} | Fail]}
+            end,
+            {[], []},
+            Results
+        ),
+    case OkLists of
+        [] ->
+            {error, lists:reverse(Failures)};
+        _ ->
+            {ok, lists:usort(lists:append(lists:reverse(OkLists)))}
+    end.
+
+first_failure([{_, Detail} | _]) -> Detail;
+first_failure([]) -> no_keys.
 
 %% One provider failure, as carried in the run summary, in the log line
 %% and (rendered) in `task_runs.error`: the class is what the operator
@@ -386,7 +513,7 @@ retryable({http_status, Code}) when is_integer(Code), Code >= 500 -> true;
 retryable(_) -> false.
 
 %% Classified `/models` fetch: at most one retry, and only for transient
-%% failures inside the pass's retry window.
+%% failures inside the fetch's deadline (the union's per-provider budget).
 http_get_json(Url, Token, RetryUntil) ->
     case http_get_models(Url, Token) of
         {error, Detail} = Err ->
@@ -492,7 +619,22 @@ http_get_dashscope_pages(_Root, _Token, _RetryUntil, Page, Acc, _Total) when
     Page > ?DASHSCOPE_MAX_PAGES
 ->
     {ok, lists:usort(Acc)};
-http_get_dashscope_pages(Root, Token, RetryUntil, Page, Acc, Total0) ->
+http_get_dashscope_pages(Root, Token, Deadline, Page, Acc, Total0) ->
+    case erlang:system_time(millisecond) >= Deadline of
+        true ->
+            %% Pagination is the one path that can outlive a whole pass:
+            %% stop at the deadline and keep what is already collected.
+            logger:info(#{
+                what => janus_model_sync_page_deadline,
+                page => Page,
+                collected => length(Acc)
+            }),
+            {ok, lists:usort(Acc)};
+        false ->
+            http_get_dashscope_page(Root, Token, Deadline, Page, Acc, Total0)
+    end.
+
+http_get_dashscope_page(Root, Token, RetryUntil, Page, Acc, Total0) ->
     Url =
         lists:flatten(
             io_lib:format("~s?page_no=~B&page_size=~B", [
