@@ -124,6 +124,11 @@ class Config:
         self.entitlement_synthetic_probes: bool = _bool_env(
             "JANUS_ENTITLEMENT_SYNTHETIC_PROBES", True
         )
+        # Traffic demotion (v2): a terminal usage row whose retry-time
+        # classification is `deny` — provider codes/wording, never a bare
+        # 400 — writes a deny row for that (key, listing). Off keeps the
+        # refresher promote-only, exactly as in v1.
+        self.entitlement_traffic_demote: bool = _bool_env("JANUS_ENTITLEMENT_TRAFFIC_DEMOTE", False)
 
         # Upstream TLS
         self.upstream_tls_verify: str = _str_env("JANUS_UPSTREAM_TLS_VERIFY", "peer")

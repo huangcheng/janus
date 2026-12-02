@@ -36,7 +36,12 @@ plan; the invariants below are the ones code paths must preserve):
     — wipe all rows, bump the generation (gateways drop the broken mark
     immediately), queue a re-probe bootstrap.
 8.  Traffic evidence may only PROMOTE to ok in v1 (status-only 400
-    cannot distinguish deny from input-shape).
+    cannot distinguish deny from input-shape). v2 adds ONE demotion,
+    behind JANUS_ENTITLEMENT_TRAFFIC_DEMOTE: a terminal row whose
+    retry-time classification is `deny` — the gateway already matched
+    the provider's codes/wording, which is the distinction a bare status
+    lacked. 401/403 stay key-level (`auth`); 429/5xx/content filters
+    never demote.
 9.  Crash/restart safety: daily budget counters live in Postgres, jobs
     are re-derivable (healing recomputes candidates every tick).
 10. Missing-table tolerance on the READ side is a gateway concern; here
@@ -1103,10 +1108,35 @@ async def _healing_tick_body() -> dict:
             )
         ]
 
+        missing_rows = [
+            (r["provider_key_id"], r["model_name"])
+            for r in await database.fetch(
+                """
+            SELECT pk.id AS provider_key_id, pm.name AS model_name
+            FROM provider_keys pk
+            JOIN provider_models pm ON pm.provider_id = pk.provider_id
+            WHERE pk.provider_id = $1 AND pk.enabled = 1 AND pm.enabled = 1
+              AND NOT EXISTS (
+                  SELECT 1 FROM key_entitlements ke
+                  WHERE ke.provider_key_id = pk.id AND ke.model_name = pm.name
+              )
+            ORDER BY pm.name
+            LIMIT $2
+            """,
+                pid,
+                HEAL_MAX_CANDIDATES,
+            )
+        ]
+
         candidates = (
             [(kid, mn) for kid, mn in balance_rows if mn not in premarked]
             + [(kid, mn) for kid, mn in deny_rows if mn not in premarked]
             + [(kid, mn) for kid, mn in ok_rows if mn not in premarked]
+            # A listing discovered after the last bootstrap has NO row,
+            # and "no row" means eligible — the stepfun listings shipped
+            # for weeks without ever being probed. Lowest priority: known
+            # failures heal first, then coverage gaps.
+            + [(kid, mn) for kid, mn in missing_rows if mn not in premarked]
         )[: max(0, HEAL_MAX_CANDIDATES - len(broken_keys))]
 
         if broken_keys or balance_canaries or candidates:
@@ -1212,15 +1242,77 @@ async def refresh_from_traffic(force: bool = False) -> dict:
         pairs = [(r["provider_key_id"], r["listing"], int(r["ts"])) for r in rows]
         promoted = await _promote_traffic_rows(pairs)
 
+        demoted = 0
+        if config.entitlement_traffic_demote:
+            demoted = await _demote_denied_rows(cutoff)
+            if demoted:
+                # The gateway re-reads the carrier only when the generation
+                # moves; without this the new deny rows stay invisible
+                # until some unrelated config change.
+                await database.bump_generation()
+
         canaries = await _balance_canary_heuristic(cutoff)
         _last_refresh = {
             "ran_at": _now_iso(),
             "scanned": scanned,
             "promoted": promoted,
+            "demoted": demoted,
             "balance_canaries": canaries,
         }
         _last_refresh_at = time.time()
         return _last_refresh
+
+
+async def _demote_denied_rows(cutoff: int) -> int:
+    """Classified-deny demotion from real traffic (v2, knob-gated).
+
+    Only the gateway's retry-time verdict counts: `failover_reason =
+    'deny'` means the provider's own code or wording matched an
+    entitlement rule, so this is a model-activation failure and not the
+    caller's input — the exact distinction status-only learning lacked.
+    A bare 400, a 429, a 5xx and a content-filter rejection never reach
+    this query; 401/403 are classified `auth` (key-level) and stay out.
+
+    Per-ATTEMPT rows are the point: a denied key is recorded on a
+    non-terminal attempt and the walk moves on to the next key, so the
+    terminal row may belong to the key that succeeded. Filtering on
+    `is_terminal` would miss precisely the multi-key case this exists for.
+    Newest event per (key, listing) wins, and the write keeps the
+    checked_at guard, so an older failure cannot outrank a newer ok.
+    """
+    rows = await database.fetch(
+        """
+        SELECT DISTINCT ON (ue.provider_key_id,
+                            COALESCE(mr.upstream_model_id, m.name))
+               ue.provider_key_id, ue.ts, ue.status, ue.error_code,
+               COALESCE(mr.upstream_model_id, m.name) AS listing
+        FROM usage_events ue
+        LEFT JOIN models m ON m.id = ue.model_id
+        LEFT JOIN model_routes mr
+               ON mr.model_id = ue.model_id AND mr.provider_id = ue.provider_id
+        WHERE ue.ts >= $1
+          AND ue.failover_reason = 'deny'
+          AND ue.status IN (400, 403, 404)
+          AND ue.provider_key_id IS NOT NULL AND ue.model_id IS NOT NULL
+          AND COALESCE(mr.upstream_model_id, m.name) IS NOT NULL
+        ORDER BY ue.provider_key_id, COALESCE(mr.upstream_model_id, m.name),
+                 ue.ts DESC
+        """,
+        cutoff,
+    )
+    written = 0
+    for r in rows:
+        if await _write_evidence(
+            r["provider_key_id"],
+            r["listing"],
+            "deny",
+            int(r["status"]),
+            r["error_code"],
+            source="traffic",
+            event_ts=int(r["ts"]),
+        ):
+            written += 1
+    return written
 
 
 async def refresh_opportunistic() -> None:
