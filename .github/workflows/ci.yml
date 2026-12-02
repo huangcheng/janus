@@ -74,6 +74,14 @@ jobs:
         # root from its own path, so the working directory does not matter.
         run: ./scripts/verification/assert_eunit_nonempty.sh
 
+      - name: Video relay e2e
+        # Boots the gateway on SQLite against a mock provider and asserts the
+        # paths EUnit cannot see: the signed upload URL (HMAC, no bearer,
+        # 206/416 range), byte-identical `video_url` passthrough, and the
+        # per-binding gate that refuses an unflagged leg with 400 before
+        # dispatch. Needs only python3, sqlite3 and curl, all on the runner.
+        run: ./scripts/verification/video_relay_e2e.sh
+
       - name: Source line budget (OCR scannable)
         # Soft warn >2500; hard fail >4000 (OCR skips `too_large` files).
         working-directory: .

@@ -16,6 +16,16 @@ Env knobs (all optional except the key):
   JANUS_BENCH_DAILY_TOKENS   UTC-day in+out cap  (default 2_000_000; 0 = uncapped)
   JANUS_BENCH_DATA_DIR       state directory     (default /var/lib/janus-bench,
                                                    falls back to ./bench-data)
+  JANUS_BENCH_VIDEO_URL      signed file URL for the `chat_video` scenario
+  JANUS_BENCH_VIDEO_MODELS   comma-separated models that may receive it
+
+The video scenario is opt-in and model-scoped on purpose: a `video_url` sent
+to a binding not flagged `video_input` is a deliberate 400, so probing every
+model would read as a gateway outage. Upload a small clip once
+(`POST /v1/files` with `purpose=video`), copy the returned signed URL into
+JANUS_BENCH_VIDEO_URL, and list only bindings the Router flags as video. The
+URL expires (default 1h), so this is a soak-window probe, not a permanent
+fixture.
 """
 
 import http.client
@@ -117,6 +127,22 @@ def _scenarios():
         ("anthropic_stream", "anthropic", True, "In one short sentence, describe the snow.", 512),
         ("anthropic_zh_stream", "anthropic", True, _ZH_TEXT, 1024),
     ]
+
+
+def _video_targets():
+    """(url, models) for the opt-in `chat_video` scenario, or None.
+
+    Scoped deliberately: see the module docstring — an unflagged binding
+    answers 400 `video_input_unavailable` by design, so only models the
+    operator names are probed.
+    """
+    url = os.environ.get("JANUS_BENCH_VIDEO_URL", "").strip()
+    names = [
+        m.strip() for m in os.environ.get("JANUS_BENCH_VIDEO_MODELS", "").split(",") if m.strip()
+    ]
+    if not url or not names:
+        return None
+    return url, [m for m in names if m in MODELS]
 
 
 # --- HTTP + SSE -----------------------------------------------------------
@@ -869,6 +895,35 @@ def run_round():
             round_rows.append(row)
             _check_row(row, rows24 + round_rows)
             time.sleep(2)  # gentle pacing; this is a watchdog, not a load test
+    video = _video_targets()
+    if video:
+        url, vmodels = video
+        for model in vmodels:
+            if _stop:
+                break
+            body = {
+                "model": model,
+                "max_tokens": 64,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": "In one sentence, what happens in this video?",
+                            },
+                            {"type": "video_url", "video_url": {"url": url}},
+                        ],
+                    }
+                ],
+            }
+            row = _request("chat", False, body)
+            row["model"] = model
+            row["scenario"] = "chat_video"
+            _append(row)
+            round_rows.append(row)
+            _check_row(row, rows24 + round_rows)
+            time.sleep(2)
     _write_report((_day_rows()))  # includes today's file only
     oks = [r for r in round_rows if r.get("status") == 200]
     tt = [r["ttfb_ms"] for r in oks if r.get("ttfb_ms")]

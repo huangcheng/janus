@@ -114,6 +114,12 @@ do not compensate by exploding the tree into tiny one-helper files.
     because `rebar3 eunit` exits 0 when nothing ran;
   - `../scripts/verification/assert_source_line_budget.sh` — hard-fail
     source files over 4000 lines (OCR `too_large`); warn over 2500;
+  - `./scripts/verification/video_relay_e2e.sh` (run from `gateway/`) —
+    boots the gateway on SQLite against a mock provider and asserts the
+    wire-level paths EUnit cannot see: the signed upload URL (HMAC, no
+    bearer, 206/416), byte-identical `video_url` passthrough, and the
+    per-binding gate that refuses an unflagged leg with 400 before
+    dispatch;
   - dashboard: `scripts/lint_all.sh` (ruff + SPA typecheck + build).
 - **OCR audits every commit — locally, never in CI.** Enable the
   checked-in hooks once per clone: `git config core.hooksPath .githooks`.
