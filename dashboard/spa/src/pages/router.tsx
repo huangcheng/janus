@@ -387,6 +387,127 @@ function BindingRowView({
   )
 }
 
+type DeadBinding = {
+  model_id: number
+  provider_id: number
+  model: string
+  provider: string
+  upstream_model_id: string | null
+  n: number
+  last_ts: number
+  last_status: number
+  last_detail: string | null
+  kind: "not_activated" | "model_not_found" | "auth" | "rejected"
+}
+
+const DEAD_KIND_LABEL: Record<DeadBinding["kind"], string> = {
+  not_activated: "product not activated",
+  model_not_found: "model not found",
+  auth: "auth rejected",
+  rejected: "upstream rejects",
+}
+
+/** Enabled bindings whose recent upstream results are failures ONLY.
+ *
+ *  A listing that was enabled but never activated (DashScope: "The
+ *  product is not activated") or whose upstream model id is gone still
+ *  has a working sibling leg, so the public name looks healthy while
+ *  every request landing on this leg pays a failed attempt. The card is
+ *  the operator's one glance at that, with the disable it implies.
+ *  429 / 5xx / content-filter 400s are excluded server-side — those are
+ *  transient or the caller's fault, not a dead listing. */
+function DeadBindingsCard({ onChanged }: { onChanged: () => void }) {
+  const [rows, setRows] = useState<DeadBinding[] | null>(null)
+  const [busy, setBusy] = useState<string | null>(null)
+  const load = () =>
+    api<{ bindings: DeadBinding[] }>("/models/dead-bindings")
+      .then((r) => setRows(r.bindings))
+      .catch(() => setRows([]))
+  useEffect(() => {
+    load()
+  }, [])
+  if (!rows || rows.length === 0) return null
+  const disable = async (b: DeadBinding) => {
+    const key = `${b.model_id}:${b.provider_id}`
+    setBusy(key)
+    try {
+      await api(`/models/${b.model_id}/routes/${b.provider_id}/disable`, { method: "POST" })
+      toast.success(`${b.model} → ${b.provider} disabled`)
+      await load()
+      onChanged()
+    } catch (e: any) {
+      toast.error(e.message)
+    } finally {
+      setBusy(null)
+    }
+  }
+  return (
+    <Card className="w-full overflow-hidden border-destructive/40">
+      <CardHeader className="border-b bg-destructive/5">
+        <CardTitle>Dead listings</CardTitle>
+        <CardDescription>
+          Enabled bindings whose recent upstream results are all failures that mean the listing
+          itself is unusable. Rate limits, provider 5xx and content filters are excluded.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="px-0">
+        <Table flush>
+          <TableHeader>
+            <TableRow>
+              <TableHead>Binding</TableHead>
+              <TableHead>Why</TableHead>
+              <TableHead>Last upstream answer</TableHead>
+              <TableHead className="text-right">Actions</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {rows.map((b) => {
+              const key = `${b.model_id}:${b.provider_id}`
+              return (
+                <TableRow key={key}>
+                  <TableCell>
+                    <span className="font-medium">{b.model}</span>
+                    <span className="text-muted-foreground"> → {b.provider}</span>
+                    <div className="text-xs text-muted-foreground">
+                      {b.upstream_model_id ?? b.model} · {b.n} failed
+                      {b.n === 1 ? " try" : " tries"} ·{" "}
+                      {new Date(b.last_ts * 1000).toLocaleString()}
+                    </div>
+                  </TableCell>
+                  <TableCell>
+                    <Badge variant={b.kind === "rejected" || b.kind === "auth" ? "warning" : "danger"}>
+                      {DEAD_KIND_LABEL[b.kind]}
+                    </Badge>
+                  </TableCell>
+                  <TableCell>
+                    <span
+                      className="block max-w-[46ch] truncate text-xs text-muted-foreground"
+                      title={b.last_detail ?? ""}
+                    >
+                      {b.last_detail ?? `HTTP ${b.last_status}`}
+                    </span>
+                  </TableCell>
+                  <TableCell className="text-right">
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      disabled={busy === key}
+                      onClick={() => disable(b)}
+                    >
+                      <Power />
+                      Disable
+                    </Button>
+                  </TableCell>
+                </TableRow>
+              )
+            })}
+          </TableBody>
+        </Table>
+      </CardContent>
+    </Card>
+  )
+}
+
 export function RouterPage() {
   const [models, setModels] = useState<Model[]>([])
   const [providers, setProviders] = useState<Provider[]>([])
@@ -601,6 +722,7 @@ export function RouterPage() {
       description="Public model names agents call, each bound to one or more provider listings."
     >
       {error && <ErrorFlash message={error} />}
+      <DeadBindingsCard onChanged={load} />
       <Card className="flex h-fit max-h-full w-full flex-col self-start overflow-hidden">
         <CardHeader className="border-b">
           <CardTitle>Bindings</CardTitle>

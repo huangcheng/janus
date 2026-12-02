@@ -2,9 +2,11 @@
 
 import json
 import logging
+import re
+import time
 
 import asyncpg
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from .. import audit, cascade, database, entitlements
 from ..auth import require_auth
@@ -93,6 +95,82 @@ async def list_models(user: dict = Depends(require_auth)):
             for m in models
         ]
     }
+
+
+@router.get("/dead-bindings")
+async def dead_bindings(
+    hours: int = Query(24, ge=1, le=168),
+    min_failures: int = Query(3, ge=2, le=50),
+    user: dict = Depends(require_auth),
+):
+    """Enabled bindings whose recent upstream results are failures ONLY.
+
+    The 2026-11/12 case this exists for: a listing enabled but never
+    activated on the provider account (DashScope returns 400 "The product
+    is not activated") or an upstream model id that no longer exists. The
+    name still serves through its other legs, so nothing looks broken —
+    but every request that lands on this leg pays a failed attempt. The
+    card in the Router page turns that into one visible row and one click.
+
+    Deliberately narrow: a 429 is a rate limit, 5xx is a provider blip,
+    and `data_inspection_failed` is the caller's content — none of those
+    mean the listing is dead.
+    """
+    since = int(time.time()) - hours * 3600
+    rows = await database.fetch(
+        "SELECT a.model_id, a.provider_id, a.n, a.last_ts, a.last_status, "
+        "       a.last_code, a.last_detail, m.name AS model, p.name AS provider, "
+        "       r.upstream_model_id "
+        "FROM ("
+        "  SELECT u.model_id, u.provider_id, count(*) AS n, max(u.ts) AS last_ts,"
+        "         (array_agg(u.status ORDER BY u.ts DESC))[1] AS last_status,"
+        "         (array_agg(u.error_code ORDER BY u.ts DESC))[1] AS last_code,"
+        "         (array_agg(u.error_detail ORDER BY u.ts DESC))[1] AS last_detail,"
+        "         count(*) FILTER (WHERE u.status < 400) AS ok"
+        "  FROM usage_events u"
+        "  WHERE u.ts >= $1 AND u.is_terminal"
+        "  GROUP BY u.model_id, u.provider_id"
+        ") a "
+        "JOIN models m ON m.id = a.model_id AND m.enabled = 1 "
+        "JOIN providers p ON p.id = a.provider_id "
+        "JOIN model_routes r ON r.model_id = a.model_id AND r.provider_id = a.provider_id "
+        "WHERE a.ok = 0 AND a.n >= $2 AND r.enabled = 1 "
+        "  AND a.last_status IN (400, 401, 403, 404) "
+        "  AND coalesce(a.last_code, '') <> 'data_inspection_failed' "
+        "ORDER BY a.n DESC, a.last_ts DESC",
+        since,
+        min_failures,
+    )
+    return {
+        "bindings": [
+            dict(r) | {"kind": _dead_kind(r["last_status"], r["last_detail"])} for r in rows
+        ]
+    }
+
+
+_DEAD_PATTERNS = (
+    ("not_activated", re.compile(r"not activated|未开通|未激活|activate the product", re.I)),
+    (
+        "model_not_found",
+        re.compile(
+            r"model.{0,40}(not found|not exist|unsupported|invalid)|不存在的模型|无效的模型", re.I
+        ),
+    ),
+    ("auth", re.compile(r"unauthori[sz]ed|invalid api[_ -]?key|authentication", re.I)),
+)
+
+
+def _dead_kind(status: int, detail: str | None) -> str:
+    """Why the binding looks dead, from the provider's own words."""
+    text = detail or ""
+    for kind, pattern in _DEAD_PATTERNS:
+        if pattern.search(text):
+            return kind
+    if status in (401, 403):
+        return "auth"
+    if status == 404:
+        return "model_not_found"
+    return "rejected"
 
 
 @router.post("", status_code=201)
