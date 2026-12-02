@@ -71,6 +71,18 @@ from .entitlement_class import (
 logger = logging.getLogger("janus.dashboard.entitlements")
 
 KEY_ROW = "__key__"
+# The listing a usage row attempted, shared by the promote and the demote
+# queries so the two can never learn different names for one row: the
+# bound route's upstream id, else the public model name, else — for a
+# listing-level call (model_id NULL) — the requested name, but only when
+# it really is one of that provider's listings. For a resolved request
+# `requested_model` is the client's original (possibly virtual) name and
+# must never be written as a listing.
+LISTING_EXPR = """COALESCE(mr.upstream_model_id, m.name,
+       CASE WHEN ue.model_id IS NULL AND EXISTS (
+                SELECT 1 FROM provider_models pm
+                WHERE pm.provider_id = ue.provider_id AND pm.name = ue.requested_model)
+            THEN ue.requested_model END)"""
 # Consecutive input_shape re-probes before escalation (A.1 rule).
 ESCALATE_AFTER = 3
 # Status TTL windows at READ time (A.1): deny/broken 24h, balance 1h.
@@ -1220,21 +1232,19 @@ async def refresh_from_traffic(force: bool = False) -> dict:
     async with _refresh_lock:
         cutoff = int(time.time()) - 3600
         rows = await database.fetch(
-            """
-            SELECT DISTINCT ON (ue.provider_key_id,
-                                 COALESCE(mr.upstream_model_id, m.name))
+            f"""
+            SELECT DISTINCT ON (ue.provider_key_id, {LISTING_EXPR})
                    ue.provider_key_id, ue.ts,
-                   COALESCE(mr.upstream_model_id, m.name) AS listing,
+                   {LISTING_EXPR} AS listing,
                    COUNT(*) OVER () AS scanned
             FROM usage_events ue
             LEFT JOIN models m ON m.id = ue.model_id
             LEFT JOIN model_routes mr
                    ON mr.model_id = ue.model_id AND mr.provider_id = ue.provider_id
             WHERE ue.ts >= $1 AND ue.status = 200
-              AND ue.provider_key_id IS NOT NULL AND ue.model_id IS NOT NULL
-              AND COALESCE(mr.upstream_model_id, m.name) IS NOT NULL
-            ORDER BY ue.provider_key_id, COALESCE(mr.upstream_model_id, m.name),
-                     ue.ts DESC
+              AND ue.provider_key_id IS NOT NULL
+              AND {LISTING_EXPR} IS NOT NULL
+            ORDER BY ue.provider_key_id, {LISTING_EXPR}, ue.ts DESC
             """,
             cutoff,
         )
@@ -1277,26 +1287,34 @@ async def _demote_denied_rows(cutoff: int) -> int:
     non-terminal attempt and the walk moves on to the next key, so the
     terminal row may belong to the key that succeeded. Filtering on
     `is_terminal` would miss precisely the multi-key case this exists for.
+    A listing-level call carries no `models` row (model_id NULL), so the
+    listing name falls back to `requested_model` — but ONLY when that
+    string is a real listing of the provider: for a resolved request
+    `requested_model` is the client's original (possibly virtual) name,
+    which must never be written as a listing. Otherwise the very listings
+    that only ever fail would never be learned.
     Newest event per (key, listing) wins, and the write keeps the
     checked_at guard, so an older failure cannot outrank a newer ok.
     """
     rows = await database.fetch(
-        """
-        SELECT DISTINCT ON (ue.provider_key_id,
-                            COALESCE(mr.upstream_model_id, m.name))
-               ue.provider_key_id, ue.ts, ue.status, ue.error_code,
-               COALESCE(mr.upstream_model_id, m.name) AS listing
-        FROM usage_events ue
-        LEFT JOIN models m ON m.id = ue.model_id
-        LEFT JOIN model_routes mr
-               ON mr.model_id = ue.model_id AND mr.provider_id = ue.provider_id
-        WHERE ue.ts >= $1
-          AND ue.failover_reason = 'deny'
-          AND ue.status IN (400, 403, 404)
-          AND ue.provider_key_id IS NOT NULL AND ue.model_id IS NOT NULL
-          AND COALESCE(mr.upstream_model_id, m.name) IS NOT NULL
-        ORDER BY ue.provider_key_id, COALESCE(mr.upstream_model_id, m.name),
-                 ue.ts DESC
+        f"""
+        WITH src AS (
+            SELECT ue.provider_key_id, ue.ts, ue.status, ue.error_code,
+                   {LISTING_EXPR} AS listing
+            FROM usage_events ue
+            LEFT JOIN models m ON m.id = ue.model_id
+            LEFT JOIN model_routes mr
+                   ON mr.model_id = ue.model_id AND mr.provider_id = ue.provider_id
+            WHERE ue.ts >= $1
+              AND ue.failover_reason = 'deny'
+              AND ue.status IN (400, 403, 404)
+              AND ue.provider_key_id IS NOT NULL
+        )
+        SELECT DISTINCT ON (provider_key_id, listing)
+               provider_key_id, ts, status, error_code, listing
+        FROM src
+        WHERE listing IS NOT NULL
+        ORDER BY provider_key_id, listing, ts DESC
         """,
         cutoff,
     )
