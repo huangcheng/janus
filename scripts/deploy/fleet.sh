@@ -43,14 +43,41 @@ current_tag() {
 }
 
 health_ok() {
-    local host="$1" role="$2"
+    local host="$1" role="$2" url
     if [[ "$role" == "master" ]]; then
-        ssh_node "$host" "docker exec janus wget -qO- http://127.0.0.1:8080/healthz" >/dev/null 2>&1
+        url="http://127.0.0.1:8080/healthz"
     else
         # Workers have no public agent port; their loopback admin plane
         # (JANUS_ADMIN_BIND=127.0.0.1) answers /healthz unauthenticated.
-        ssh_node "$host" "docker exec janus wget -qO- http://127.0.0.1:8090/healthz" >/dev/null 2>&1
+        url="http://127.0.0.1:8090/healthz"
     fi
+    ssh_node "$host" "
+        docker exec janus wget -qO- $url >/dev/null 2>&1 || exit 1
+        got=\$(docker image inspect \"\$(docker inspect janus --format '{{.Image}}')\" --format '{{.Architecture}}')
+        want=\$(uname -m); case \"\$want\" in x86_64) want=amd64;; aarch64|arm64) want=arm64;; esac
+        [ \"\$got\" = \"\$want\" ] || { echo \"image arch \$got cannot run on a \$want node\" >&2; exit 1; }
+    " >/dev/null 2>&1
+}
+
+node_arch() {
+    # Docker's own naming, so it compares with image metadata.
+    local m
+    m="$(ssh_node "$1" uname -m 2>/dev/null)"
+    case "$m" in x86_64) echo amd64 ;; aarch64 | arm64) echo arm64 ;; *) echo "$m" ;; esac
+}
+
+container_healthy() {
+    # A container can be "up" in a restart loop (wrong-platform image, exec
+    # format error) — and a stale docker-proxy can still answer its port
+    # for a moment. Trust only: running, healthcheck healthy when one is
+    # defined, and an image architecture the node can actually execute.
+    local host="$1" c="$2" info image got want
+    info="$(ssh_node "$host" "docker inspect '$c' --format '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}|{{.Image}}'" 2>/dev/null)" || return 1
+    [[ "$info" == "running|healthy|"* || "$info" == "running||"* ]] || return 1
+    image="${info##*|}"
+    got="$(ssh_node "$host" "docker image inspect '$image' --format '{{.Architecture}}'" 2>/dev/null)"
+    want="$(node_arch "$host")"
+    [[ -n "$got" && "$got" == "$want" ]]
 }
 
 rewrite_image() {
@@ -113,7 +140,7 @@ deploy_node() {
     say ""; say "== $host ($role)"
     say "   current: ${prev:-<none>}"
     say "   target : $tag"
-    if [[ "$prev" == "$tag" ]]; then say "   already on target — skipping"; return 0; fi
+    if [[ "$prev" == "$tag" ]] && health_ok "$host" "$role"; then say "   already on target — healthy, skipping"; return 0; fi
     if [[ "$DRY_RUN" -eq 1 ]]; then say "   (dry-run) would pull $image and recreate janus"; return 0; fi
     record_state "$prev" "$tag" "$host"
     if ! rewrite_image "$host" "$image" janus docker-compose.yml ""; then
@@ -169,20 +196,23 @@ dashboard)
         # Each role rolls on its own: a half-finished roll (web done, worker
         # not) must be resumable by re-running this command, and the worker
         # must not depend on the web console having been off-target.
-        if [[ "$web_prev" != "$TAG" ]]; then
+        # Same tag is not proof of a converged roll: a wrong-platform image
+        # crash-loops under the tag it was built for, and a re-run must heal
+        # it rather than report "already on target". Re-pull the manifest in
+        # that case — the registry copy may have been rebuilt under the tag.
+        if [[ "$web_prev" != "$TAG" ]] || ! container_healthy "$MASTER_HOST" janus-dashboard; then
             rewrite_image "$MASTER_HOST" "$IMAGE" dashboard docker-compose.yml "" || die "dashboard roll FAILED (previous tag recorded: ${web_prev:-none})"
         else
             say "   web console already on target"
         fi
-        if [[ "$worker_prev" != "$TAG" ]]; then
+        if [[ "$worker_prev" != "$TAG" ]] || ! container_healthy "$MASTER_HOST" janus-worker; then
             rewrite_image "$MASTER_HOST" "$IMAGE" janus-worker deploy/docker-compose.temporal.yml "-f docker-compose.yml -f deploy/docker-compose.temporal.yml" || die "temporal worker roll FAILED — web is on $TAG, worker is not; re-run: $0 dashboard $TAG"
         else
             say "   temporal worker already on target"
         fi
         printf '   web health: '
         ok=0; for _ in $(seq 1 12); do
-            ssh_node "$MASTER_HOST" "docker inspect janus-dashboard --format '{{.State.Health.Status}}'" 2>/dev/null | grep -q healthy && { ok=1; break; }
-            ssh_node "$MASTER_HOST" "wget -qO- http://127.0.0.1:8091/ >/dev/null 2>&1 || curl -s -o /dev/null http://127.0.0.1:8091/" && { ok=1; break; }
+            container_healthy "$MASTER_HOST" janus-dashboard && { ok=1; break; }
             sleep 5
         done
         [[ "$ok" -eq 1 ]] && say "OK" || die "web console did not become healthy after the roll"

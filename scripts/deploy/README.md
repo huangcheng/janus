@@ -29,8 +29,14 @@ older `inventory.local` (`MASTER_HOST`, `WORKER_HOSTS`, `GW_IMAGE`,
   first replacement, so `rollback` always has somewhere to go, even after
   an interrupted roll.
 - Master first, then workers one at a time; each node is health-gated
-  (`/healthz` on the master's agent port, the worker's loopback admin plane)
-  and a failure stops the rollout with the remaining nodes untouched.
+  (`/healthz` on the master's agent port, the worker's loopback admin plane).
+  The gate also rejects a container that is restarting, unhealthy, or running
+  an image whose architecture the node cannot execute — a locally built
+  `arm64` image on an `amd64` host dies with `exec format error` while the
+  port can still be answered for a moment, and a failure stops the rollout
+  with the remaining nodes untouched.
+- Re-running a roll for a tag the node already runs is a convergence check,
+  not a no-op: a crash-looping container is re-pulled and recreated.
 - Only the `image:` line of the target compose service is rewritten (an awk
   program shipped as a file), with a timestamped copy of the compose file
   beside it.
