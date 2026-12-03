@@ -31,6 +31,8 @@
     pick_route/2,
     pick_listing_route/2,
     video_filter/2,
+    %% Entitlement visibility (models.hide_unentitled): pure carrier read.
+    name_available/1,
     %% Pure prefer-proto filter (eunit-tested with an injected lookup
     %% fun; production wires it to the catalog).
     prefer_proto_filter/3,
@@ -808,7 +810,37 @@ video_filter(Routes, Opts) when is_map(Opts) ->
 %% apply the remote latency quorum post-filter (Part B).
 pick_usable_route(PickKey, Candidates, Cool, Cursors, Now, Inflight, Lat) ->
     Usable = [R || R <- Candidates, has_usable_key(R, Cool, Now)],
-    case Usable of
+    %% routing.entitlement_strict: drop routes whose every enabled key is
+    %% freshly denied BEFORE the weighted pick, not after. Refusing in
+    %% select_key would abort a pick whose sibling route still has an
+    %% entitled key — a two-leg model would 503 on the denied leg's
+    %% share of the round-robin.
+    {Usable1, Blocked} =
+        case janus_config:entitlement_strict() of
+            true ->
+                lists:partition(
+                    fun(R) -> not route_entitlement_blocked(PickKey, R) end,
+                    Usable
+                );
+            false ->
+                {Usable, []}
+        end,
+    case Usable1 of
+        [] when Blocked =/= [] ->
+            %% Every usable route is denied for this listing. The matrix
+            %% is positive evidence, so sending would only buy a known
+            %% fail: refuse loudly. The auto-tier walk may still advance
+            %% to another NAME.
+            First = hd(Blocked),
+            #{provider_id := ProviderId} = First,
+            _ = bump_stat(entitlement_refused),
+            logger:warning(#{
+                what => janus_entitlement_refused,
+                provider => ProviderId,
+                model => upstream_model_name(PickKey, First),
+                excluded => length(Blocked)
+            }),
+            {error, {entitlement_unavailable, ProviderId, upstream_model_name(PickKey, First)}};
         [] ->
             {error, classify_key_failures(Candidates, Cool, Now)};
         _ ->
@@ -819,7 +851,7 @@ pick_usable_route(PickKey, Candidates, Cool, Cursors, Now, Inflight, Lat) ->
             %% all cooling/disabled falls through to the next. It used
             %% to be parsed and sorted but never consulted (review 06d
             %% M6).
-            Tier = priority_tier(Usable),
+            Tier = priority_tier(Usable1),
             Healthy0 = degraded_filter(
                 Tier, latency_fun(Lat), degraded_factor_pct(), degraded_floor_ms()
             ),
@@ -834,6 +866,29 @@ pick_usable_route(PickKey, Candidates, Cool, Cursors, Now, Inflight, Lat) ->
                     {error, Reason}
             end
     end.
+
+%% True when the route has enabled keys and EVERY one of them is freshly
+%% denied for the listing this pick would call. A route with no enabled
+%% key is not "entitlement blocked" — that is a key/cooldown condition
+%% the existing pick errors already name.
+route_entitlement_blocked(PickKey, #{provider_id := ProviderId} = Route) ->
+    Upstream = upstream_model_name(PickKey, Route),
+    Keys = [
+        K
+     || K <- janus_catalog:provider_keys(ProviderId),
+        maps:get(enabled, K, true)
+    ],
+    Keys =/= [] andalso
+        lists:all(
+            fun(K) ->
+                janus_catalog:entitlement_denied(
+                    ProviderId, Upstream, maps:get(id, K, undefined)
+                ) =/= false
+            end,
+            Keys
+        );
+route_entitlement_blocked(_, _) ->
+    false.
 
 has_usable_key(#{provider_id := ProviderId}, Cool, Now) ->
     provider_has_usable_key(ProviderId, Cool, Now);
@@ -884,16 +939,33 @@ select_key(PickKey, #{provider_id := ProviderId} = Route, Cool, Cursors, Now) ->
     ],
     case Allowed of
         [] when Keys0 =/= [] ->
-            %% Zero-eligible fail-open: the matrix is advisory; stale
-            %% deny/balance data must not cause a total outage.
-            _ = bump_stat(entitlement_failopen),
-            logger:warning(#{
-                what => janus_entitlement_failopen,
-                provider => ProviderId,
-                model => Upstream,
-                excluded => length(Keys0)
-            }),
-            pick_rr_key(ProviderId, Route, Keys0, Cursors);
+            case janus_config:entitlement_strict() of
+                true ->
+                    %% Last-resort guard: pick_usable_route already
+                    %% partitions such routes out, so this can only fire
+                    %% if the carrier changed between the two reads.
+                    %% Refuse rather than send into a known-fail.
+                    _ = bump_stat(entitlement_refused),
+                    logger:warning(#{
+                        what => janus_entitlement_refused,
+                        provider => ProviderId,
+                        model => Upstream,
+                        excluded => length(Keys0)
+                    }),
+                    {error, {entitlement_unavailable, ProviderId, Upstream}};
+                false ->
+                    %% Zero-eligible fail-open: the matrix is advisory;
+                    %% stale deny/balance data must not cause a total
+                    %% outage.
+                    _ = bump_stat(entitlement_failopen),
+                    logger:warning(#{
+                        what => janus_entitlement_failopen,
+                        provider => ProviderId,
+                        model => Upstream,
+                        excluded => length(Keys0)
+                    }),
+                    pick_rr_key(ProviderId, Route, Keys0, Cursors)
+            end;
         [] ->
             {error, key_status(Route, Cool, Now)};
         _ ->
@@ -901,6 +973,52 @@ select_key(PickKey, #{provider_id := ProviderId} = Route, Cool, Cursors, Now) ->
     end;
 select_key(_, _, _, _, _) ->
     {error, missing_provider_key}.
+
+%% @doc Whether `Name` has at least one enabled route or listing with an
+%% eligible key — no fresh deny/balance/broken mark for that listing.
+%% The multi-key rule: one entitled key keeps the name visible, however
+%% many sibling keys are denied. A name with NO candidate at all stays
+%% available, because "no evidence never hides": a model whose legs are
+%% all disabled is the operator's call, not an entitlement verdict. Read
+%% by /v1/models under models.hide_unentitled.
+-spec name_available(binary()) -> boolean().
+name_available(Name) when is_binary(Name) ->
+    Listings = [
+        R#{upstream_model_id => Name}
+     || R <- janus_catalog:listings_for(Name)
+    ],
+    case bound_routes(Name) ++ Listings of
+        [] -> true;
+        Candidates ->
+            lists:any(fun(R) -> route_available(Name, R) end, Candidates)
+    end.
+
+bound_routes(Name) ->
+    case janus_catalog:lookup_model(Name) of
+        {ok, #{id := Id}} ->
+            [R || R <- janus_catalog:routes_for_model(Id), maps:get(enabled, R, true)];
+        _ ->
+            []
+    end.
+
+route_available(PickKey, #{provider_id := ProviderId} = Route) ->
+    Upstream = upstream_model_name(PickKey, Route),
+    Keys = [
+        K
+     || K <- janus_catalog:provider_keys(ProviderId),
+        maps:get(enabled, K, true)
+    ],
+    Keys =/= [] andalso
+        lists:any(
+            fun(K) ->
+                janus_catalog:entitlement_denied(
+                    ProviderId, Upstream, maps:get(id, K, undefined)
+                ) =:= false
+            end,
+            Keys
+        );
+route_available(_, _) ->
+    false.
 
 %% The listing a bound route would call must not be EXPLICITLY disabled
 %% (janus_catalog:listing_enabled/2). Provider enablement is checked further

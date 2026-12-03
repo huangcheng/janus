@@ -313,6 +313,10 @@ is_advanceable_pick_error({all_cooling, _}) -> true;
 is_advanceable_pick_error(provider_disabled) -> true;
 is_advanceable_pick_error(keys_disabled) -> true;
 is_advanceable_pick_error(missing_provider_key) -> true;
+%% Every route for this name is denied; the auto-tier walk may still
+%% advance to the next NAME, which is a different model with its own
+%% keys. Same-tier routes are already handled inside the pick.
+is_advanceable_pick_error({entitlement_unavailable, _, _}) -> true;
 is_advanceable_pick_error(_) -> false.
 
 %% D5's commit marker is the Cowboy WRITE (mark_client_committed on
@@ -1179,7 +1183,16 @@ pick_error_status(catalog_not_ready) -> 503;
 %% configuration is incomplete, which is a client-visible 4xx (the request
 %% asked for something this model cannot carry yet), not a 404 "no route".
 pick_error_status(no_video_route) -> 400;
+%% routing.entitlement_strict: a servable shape whose every key is
+%% freshly denied is a server-side capability gap, not a client error.
+pick_error_status({entitlement_unavailable, _, _}) -> 503;
 pick_error_status(_) -> 404.
+
+provider_label(ProviderId) ->
+    case janus_catalog:lookup_provider(ProviderId) of
+        {ok, #{name := N}} when is_binary(N) -> N;
+        _ -> integer_to_binary(ProviderId)
+    end.
 
 do_reply_pick_error(ClientProto, Req, State, all_cooling) ->
     do_reply_pick_error(ClientProto, Req, State, {all_cooling, 5000});
@@ -1239,6 +1252,26 @@ do_reply_pick_error(ClientProto, Req, State, no_video_route) ->
         400,
         <<"video_input_unavailable">>,
         <<"this model has no binding flagged for video input; flag a leg on the Router page (video_url passes through only to flagged chat-protocol bindings)">>
+    );
+do_reply_pick_error(ClientProto, Req, State, {entitlement_unavailable, ProviderId, Upstream}) ->
+    %% routing.entitlement_strict: every enabled key is freshly denied
+    %% for this listing, and that is positive evidence — the provider's
+    %% own code/wording or a probe. Refusing here is the loud version of
+    %% a dispatch that could only fail upstream; the walk has already
+    %% tried the other routes and names.
+    Provider = provider_label(ProviderId),
+    Msg = iolist_to_binary([
+        "every enabled key for '", Upstream, "' on provider ", Provider,
+        "' is denied by the entitlement matrix; activate the product or add "
+        "an entitled key (Router > Dead listings)"
+    ]),
+    janus_http_proxy:reply_err(
+        ClientProto,
+        Req,
+        State,
+        503,
+        <<"model_entitlement_unavailable">>,
+        Msg
     );
 do_reply_pick_error(ClientProto, Req, State, _Reason) ->
     janus_http_proxy:reply_err(ClientProto, Req, State, 404, <<"no_route">>, <<"no route for model">>).

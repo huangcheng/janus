@@ -141,7 +141,25 @@ list_models(Agent) ->
                     ets:insert_new(Seen, {Name, true})
                 ],
                 Names0 = filter_allowed(Agent, lists:sort(Bound ++ Listings) ++ auto_names()),
-                Names = [Name || Name <- Names0, not maps:is_key(Name, Disabled)],
+                Names1 =
+                    case janus_config:entitlement_hide_unentitled() of
+                        true ->
+                            %% Visibility is DERIVED from the entitlement
+                            %% carrier: a name stays advertised while at
+                            %% least one enabled key on one of its routes
+                            %% or listings is eligible. One entitled key
+                            %% is enough however many siblings are denied,
+                            %% and a name with no candidate at all is kept
+                            %% — no evidence never hides, so janus-auto
+                            %% and a model whose legs are all disabled are
+                            %% untouched. Nothing is written: a new key or
+                            %% a console activation restores a name on the
+                            %% next carrier reload.
+                            [N || N <- Names0, janus_lb:name_available(N)];
+                        false ->
+                            Names0
+                    end,
+                Names = [Name || Name <- Names1, not maps:is_key(Name, Disabled)],
                 Meta = janus_catalog:listings_summary(),
                 [model_entry(Name, maps:get(Name, Meta, #{})) || Name <- Names]
             after

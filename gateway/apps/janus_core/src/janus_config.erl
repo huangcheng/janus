@@ -32,6 +32,13 @@
 %% Part 1). Absent key = no override, hence the defaulted accessor.
 -export([worker_capacity_overrides/0]).
 
+%% Entitlement knobs (2026-12-03): hide_unentitled filters /v1/models,
+%% strict refuses dispatch when every key is freshly denied. Missing
+%% group = both OFF (the shipped default).
+-export([entitlement_hide_unentitled/0, entitlement_strict/0]).
+%% Exported for eunit: the settings-group validator.
+-export([validate_entitlement/1]).
+
 -define(SERVER, ?MODULE).
 -define(DEFAULT_POLL_MS, 2000).
 %% Spell this key consistently with the deferred pool-side reader
@@ -481,6 +488,27 @@ distribute_settings(Rows) ->
                             what => janus_settings_bad_value, key => files
                         })
                 end;
+            %% Entitlement knobs (2026-12-03): {"hide_unentitled":
+            %% bool, "strict": bool}. Missing = both OFF (shipped
+            %% default); janus_http_models and janus_lb read the PT.
+            (#{key := <<"entitlement">>, value := V}) ->
+                case decode_json(V) of
+                    {ok, Map} when is_map(Map) ->
+                        case validate_entitlement(Map) of
+                            {ok, Clean} ->
+                                persistent_term:put({janus, entitlement_cfg}, Clean);
+                            {error, Reason} ->
+                                logger:warning(#{
+                                    what => janus_settings_bad_value,
+                                    key => entitlement,
+                                    reason => Reason
+                                })
+                        end;
+                    _ ->
+                        logger:warning(#{
+                            what => janus_settings_bad_value, key => entitlement
+                        })
+                end;
             %% Curated per-model capability overrides (spec: janus-auto
             %% image routing). Map of public model name -> #{vision =>
             %% bool, ...}. janus_catalog:vision_capable/1 reads the PT.
@@ -620,6 +648,30 @@ maybe_clear_absent(Present, Key, PutFun) ->
 -spec worker_capacity_overrides() -> map().
 worker_capacity_overrides() ->
     persistent_term:get(?PT_WORKER_CAPACITY, #{}).
+
+%% Entitlement knobs read at request/list time. Absent group and absent
+%% flags both read as false: the shipped behaviour is unchanged until the
+%% operator flips them from the dashboard.
+entitlement_hide_unentitled() ->
+    maps:get(<<"hide_unentitled">>, entitlement_cfg(), false).
+
+entitlement_strict() ->
+    maps:get(<<"strict">>, entitlement_cfg(), false).
+
+entitlement_cfg() ->
+    persistent_term:get({janus, entitlement_cfg}, #{}).
+
+%% Reject rather than coerce: a truthy string ("yes") silently becoming
+%% true would hide models the operator meant to keep listed. Only the two
+%% known flags are stored; unknown keys are ignored here because the
+%% dashboard PUT already refuses them.
+validate_entitlement(Map) ->
+    Keys = [<<"hide_unentitled">>, <<"strict">>],
+    Clean = lists:foldl(fun(K, Acc) -> Acc#{K => maps:get(K, Map, false)} end, #{}, Keys),
+    case [K || K := V <- Clean, not is_boolean(V)] of
+        [] -> {ok, Clean};
+        [K | _] -> {error, {not_a_boolean, K}}
+    end.
 
 %% maybe_clear_absent/3 only ever calls this with `undefined`.
 %% Telemetry config validation. Reject rather than coerce: a ratio of

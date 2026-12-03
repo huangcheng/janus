@@ -60,3 +60,12 @@ shared_rule_is_case_insensitive_like_the_dashboard_test() ->
             <<"The Product Is Not Activated">>
         )
     ).
+
+strict_refusal_is_a_503_that_the_walk_can_advance_past_test() ->
+    %% routing.entitlement_strict refuses a route whose every key is
+    %% freshly denied. It is a server-side capability gap (503), and the
+    %% same-tier/next-name walk must keep going: a sibling route may have
+    %% an entitled key.
+    Reason = {entitlement_unavailable, 1, <<"some-listing">>},
+    ?assertEqual(503, janus_http_proxy_failover:pick_error_status(Reason)),
+    ?assertEqual(true, janus_http_proxy_failover:is_advanceable_pick_error(Reason)).
