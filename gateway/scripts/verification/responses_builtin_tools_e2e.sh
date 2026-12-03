@@ -164,9 +164,9 @@ class H(BaseHTTPRequestHandler):
             return
         # /chat — openai_chat dialect
         if wants_stream:
-            chunk = {"id": "chatcmpl-e2e", "object": "chat.completion.chunk",
+            chunk = {"id": "chatcmpl-e2e", "object":"chat.completion.chunk",
                      "model": "mock-chat",
-                     "choices": [{"index": 0, "delta": {"content": "hi"},
+                     "choices": [{"index": 0, "delta": {"content":"hi"},
                                   "finish_reason": None}],
                      "usage": {"prompt_tokens": 5, "completion_tokens": 1}}
             self.send_response(200)
@@ -182,9 +182,9 @@ class H(BaseHTTPRequestHandler):
         payload = json.dumps({"id": "chatcmpl-e2e", "object": "chat.completion",
                               "model": "mock-chat",
                               "choices": [{"index": 0,
-                                           "message": {"role": "assistant",
-                                                       "content": "hi"},
-                                           "finish_reason": "stop"}],
+                                           "message": {"role":"assistant",
+                                                       "content":"hi"},
+                                           "finish_reason":"stop"}],
                               "usage": {"prompt_tokens": 5,
                                         "completion_tokens": 1}}).encode()
         self.send_header('content-length', str(len(payload)))
@@ -418,6 +418,36 @@ if [ "$B6N" -ge 2 ]; then
 else
   bad "B6 retried before giving up" "only $B6N upstream attempt(s)"
 fi
+
+# ---------------------------------------------------------------- B7
+# The last empty cell of the protocol matrix (2026-12-03): a CHAT client
+# streaming against a responses-only model. Before responses_to_chat/2
+# this was a pre-flight 400 (stream_requires_native_protocol) and the
+# route was not even a candidate for a chat client.
+N6=$(mock_count)
+B7=$(curl -s -o "$OUT/b7.sse" -w "%{http_code}" -X POST "$BASE/v1/chat/completions" \
+  -H "$AUTH" -H 'content-type: application/json' \
+  -d '{"model":"mock-resp","stream":true,"messages":[{"role":"user","content":"hi"}]}')
+check "B7 chat client streams a responses-only model (http)" "200" "$B7"
+assert_delta "B7 exactly one upstream POST" "$N6" 1 "$(mock_count)"
+grep -q '"object":"chat.completion.chunk"' "$OUT/b7.sse" \
+  && ok "B7 re-framed as chat.completion.chunk" \
+  || bad "B7 re-framed as chat.completion.chunk" "$(head -c 300 "$OUT/b7.sse")"
+grep -q '"role":"assistant"' "$OUT/b7.sse" \
+  && ok "B7 role delta present" \
+  || bad "B7 role delta present" "$(head -c 300 "$OUT/b7.sse")"
+grep -q '"content":"hi"' "$OUT/b7.sse" \
+  && ok "B7 text delta carried through" \
+  || bad "B7 text delta carried through" "$(head -c 300 "$OUT/b7.sse")"
+grep -q '"finish_reason":"stop"' "$OUT/b7.sse" \
+  && ok "B7 finish_reason stop" \
+  || bad "B7 finish_reason stop" "$(head -c 300 "$OUT/b7.sse")"
+grep -q '"prompt_tokens":10' "$OUT/b7.sse" \
+  && ok "B7 usage mapped from response.usage" \
+  || bad "B7 usage mapped from response.usage" "$(head -c 300 "$OUT/b7.sse")"
+grep -q '^data: \[DONE\]' "$OUT/b7.sse" \
+  && ok "B7 chat terminator [DONE]" \
+  || bad "B7 chat terminator [DONE]" "$(tail -c 120 "$OUT/b7.sse")"
 
 # ---------------------------------------------------------------- summary
 printf '%s\n' "--- $pass passed, $fail failed ---" | tee "$OUT/summary.txt"

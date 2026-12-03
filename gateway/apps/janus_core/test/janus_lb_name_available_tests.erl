@@ -140,15 +140,18 @@ strict_rows() ->
     #{
         models => [
             #{id => 5, name => <<"mixed">>, enabled => 1},
-            #{id => 6, name => <<"all-denied">>, enabled => 1}
+            #{id => 6, name => <<"all-denied">>, enabled => 1},
+            #{id => 7, name => <<"preferred-denied">>, enabled => 1}
         ],
         model_routes => [
             route(5, 10, <<"l-deny">>),
             route(5, 10, <<"l-ok">>),
-            route(6, 10, <<"l-deny">>)
+            route(6, 10, <<"l-deny">>),
+            route(7, 10, <<"l-deny">>),
+            route(7, 11, <<"l-deny">>)
         ],
-        providers => [provider(10)],
-        provider_keys => [key(100, 10), key(101, 10)],
+        providers => [provider(10), provider_proto(11, <<"openai_responses">>)],
+        provider_keys => [key(100, 10), key(101, 10), key(110, 11)],
         key_entitlements => [
             #{provider_key_id => 100, provider_id => 10, model_name => <<"l-deny">>, status => <<"deny">>},
             #{provider_key_id => 101, provider_id => 10, model_name => <<"l-deny">>, status => <<"deny">>},
@@ -183,3 +186,25 @@ validate_entitlement_test() ->
         {error, {not_a_boolean, <<"strict">>}},
         janus_config:validate_entitlement(#{<<"strict">> => <<"yes">>})
     ).
+
+
+%% A streaming chat client prefers its own protocol, but entitlement is a
+%% HARD filter applied first: when the preferred chat route is fully
+%% denied, the entitled responses route must still serve (translated),
+%% not a 503.
+preferred_denied_falls_back_to_the_entitled_route_test() ->
+    persistent_term:put({janus, entitlement_cfg}, #{<<"strict">> => true}),
+    janus_catalog:publish(?GEN_STRICT, janus_catalog:build(strict_rows())),
+    {ok, Lb} = janus_lb:start_link(),
+    try
+        ?assertMatch(
+            {ok, #{provider_id := 11}},
+            janus_lb:pick_route(7, #{prefer_proto => <<"openai_chat">>})
+        )
+    after
+        stop(Lb)
+    end.
+
+provider_proto(Id, Proto) ->
+    Base = provider(Id),
+    Base#{protocol => Proto}.

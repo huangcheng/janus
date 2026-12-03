@@ -70,10 +70,10 @@
     %% an adjacency phrase — the failing client shape becomes
     %% diagnosable from the log ring alone.
     message_shape/1,
-    %% Provider-protocol streaming eligibility: chat clients over a
-    %% responses provider stay pre-flight 400; anthropic clients ride
-    %% the responses->messages SSE mapper. Shared by the dispatch
-    %% guard and route selection.
+    %% Provider-protocol streaming eligibility: every client face has a
+    %% responses->client SSE mapper (chat and anthropic), so no pair is
+    %% pre-flight 400 any more. Shared by the dispatch guard and route
+    %% selection.
     stream_pair_untranslatable/2,
     %% Tools/tool_choice shape translation (audit Q4).
     responses_tool_choice_to_chat/1,
@@ -2240,10 +2240,12 @@ created_unix(_) ->
 -spec stream_pair_untranslatable(proto(), proto()) -> boolean().
 stream_pair_untranslatable(openai_responses, openai_responses) ->
     false;
-%% Responses-provider streaming now translates to the Anthropic face
-%% (2026-11-21). Chat clients still have no Responses->Chat SSE
-%% mapper, so they keep the pre-flight 400.
+%% Responses-provider streaming translates to the Anthropic face
+%% (2026-11-21) and to the Chat face (2026-12-03, responses_to_chat/2):
+%% the matrix has no empty cell left for the three client faces.
 stream_pair_untranslatable(anthropic_messages, openai_responses) ->
+    false;
+stream_pair_untranslatable(openai_chat, openai_responses) ->
     false;
 stream_pair_untranslatable(_, openai_responses) ->
     true;
@@ -3011,6 +3013,8 @@ translate_sse(openai_responses, anthropic_messages, Event, St) ->
     anthro_to_responses_stream(Event, St);
 translate_sse(anthropic_messages, openai_responses, Event, St) ->
     responses_to_anthropic(Event, St);
+translate_sse(openai_chat, openai_responses, Event, St) ->
+    responses_to_chat(Event, St);
 translate_sse(_ClientProto, _ProviderProto, _Event, St) ->
     {error, translate_unsupported, St}.
 anthro_to_chat(#{type := <<"ping">>}, St) ->
@@ -4927,7 +4931,17 @@ responses_tool_added(
                                     Key, responses_call_id(Item), Name, ItemId, St
                                 )};
                         false ->
-                            {error, tool_args_cap, St}
+                            %% 4-tuple with cap_info(): the only
+                            %% tool_args_cap shape translate_chunk/4
+                            %% finishes (a bare 3-tuple is a case_clause
+                            %% there). Shared with responses_pending/2.
+                            {error, tool_args_cap,
+                                cap_info(
+                                    calls,
+                                    map_size(St#sse_st.pending_tools) +
+                                        map_size(St#sse_st.tools)
+                                ),
+                                St}
                     end
             end
     end;
@@ -5331,6 +5345,319 @@ responses_anthropic_stop(_, _Resp, St) ->
     end.
 
 %%%-------------------------------------------------------------------
+%%% Responses-provider streaming -> Chat client (2026-12-03): the last
+%%% empty cell of the protocol matrix. A model served only on the
+%%% Responses face used to be a pre-flight 400 for chat clients; its
+%%% stream is now re-framed as chat.completion.chunk. Tool calls go out
+%%% ONCE at arguments.done / output_item.done, because the DashScope
+%%% dialect may never carry the name on the way in — a nameless
+%%% tool_call is unusable client-side, so a name that never arrives
+%%% fails closed instead of guessing. The accumulator helpers, caps and
+%%% the half-call terminal guard are shared with the anthropic mapper.
+%%%-------------------------------------------------------------------
+
+responses_to_chat(_Event, #sse_st{terminal_sent = true} = St) ->
+    {ok, [], St};
+responses_to_chat(#{type := <<"response.created">>, data := D}, St) when is_map(D) ->
+    Resp = responses_response_map(D),
+    Id = bin_or(maps:get(<<"id">>, Resp, undefined), chat_synthetic_id()),
+    Model = bin_or(maps:get(<<"model">>, Resp, undefined), <<"unknown">>),
+    Created = created_now(St),
+    Chunk = #{
+        <<"id">> => Id,
+        <<"object">> => <<"chat.completion.chunk">>,
+        <<"created">> => Created,
+        <<"model">> => Model,
+        <<"choices">> => [
+            #{<<"index">> => 0, <<"delta">> => #{<<"role">> => <<"assistant">>}}
+        ]
+    },
+    {ok, [chat_frame(Chunk)], St#sse_st{
+        role_sent = true, msg_id = Id, model = Model, created = Created
+    }};
+responses_to_chat(#{type := <<"response.in_progress">>}, St) ->
+    {ok, [], St};
+responses_to_chat(#{type := <<"response.output_item.added">>, data := D}, St) when
+    is_map(D)
+->
+    %% Reset the per-item dedupe window, exactly like the anthropic
+    %% mapper: a second message item's output_item.done is only a
+    %% duplicate if THIS item streamed deltas.
+    responses_tool_added(D, responses_item_flags(D, St));
+responses_to_chat(#{type := <<"response.output_item.done">>, data := D}, St) when
+    is_map(D)
+->
+    case maps:get(<<"item">>, D, #{}) of
+        #{<<"type">> := <<"function_call">>} = Item ->
+            case responses_tool_key(D, St) of
+                undefined ->
+                    {error, translate_unsupported, St};
+                Key ->
+                    responses_chat_tool_emit(
+                        Key,
+                        maps:get(<<"name">>, Item, undefined),
+                        maps:get(<<"arguments">>, Item, undefined),
+                        St
+                    )
+            end;
+        #{<<"type">> := <<"message">>} = Item ->
+            %% A reduced dialect may deliver the whole message only here,
+            %% with no deltas: recover the text unless it already streamed.
+            responses_chat_done_text(Item, St);
+        #{<<"type">> := <<"reasoning">>} = Item ->
+            responses_chat_done_reasoning(Item, St);
+        _ ->
+            {ok, [], St}
+    end;
+responses_to_chat(#{type := <<"response.content_part.added">>}, St) ->
+    {ok, [], St};
+responses_to_chat(#{type := <<"response.content_part.done">>}, St) ->
+    {ok, [], St};
+responses_to_chat(#{type := <<"response.output_text.delta">>, data := D}, St) when
+    is_map(D)
+->
+    case maps:get(<<"delta">>, D, undefined) of
+        C when is_binary(C), C =/= <<>> -> responses_chat_text(C, St);
+        _ ->
+            {ok, [], St}
+    end;
+responses_to_chat(#{type := <<"response.output_text.done">>}, St) ->
+    {ok, [], St};
+responses_to_chat(#{type := <<"response.reasoning_text.delta">>, data := D}, St) when
+    is_map(D)
+->
+    responses_chat_thinking(D, St);
+responses_to_chat(#{type := <<"response.reasoning_summary_text.delta">>, data := D}, St) when
+    is_map(D)
+->
+    responses_chat_thinking(D, St);
+responses_to_chat(#{type := T}, St) when
+    T =:= <<"response.reasoning_text.done">>;
+    T =:= <<"response.reasoning_summary_text.done">>
+->
+    {ok, [], St};
+responses_to_chat(#{type := <<"response.function_call_arguments.delta">>, data := D}, St) when
+    is_map(D)
+->
+    %% Buffer only: the header cannot go out before the name is known.
+    responses_tool_fragment(D, St);
+responses_to_chat(#{type := <<"response.function_call_arguments.done">>, data := D}, St) when
+    is_map(D)
+->
+    case responses_tool_key(D, St) of
+        undefined ->
+            {error, translate_unsupported, St};
+        Key ->
+            responses_chat_tool_emit(
+                Key,
+                maps:get(<<"name">>, D, undefined),
+                maps:get(<<"arguments">>, D, undefined),
+                St
+            )
+    end;
+responses_to_chat(#{type := <<"response.completed">>, data := D}, St) when is_map(D) ->
+    responses_chat_terminal(D, <<"completed">>, St);
+responses_to_chat(#{type := <<"response.incomplete">>, data := D}, St) when is_map(D) ->
+    responses_chat_terminal(D, <<"incomplete">>, St);
+responses_to_chat(#{type := T}, St) when
+    T =:= <<"response.failed">>; T =:= <<"error">>
+->
+    %% The caller surfaces the upstream error object; no chat terminator
+    %% may follow a failure.
+    {error, translate_unsupported, St};
+responses_to_chat(#{type := <<"done">>}, St) ->
+    %% No [DONE] on a Responses wire; tolerate a dialect that appends it.
+    responses_chat_terminal(#{}, <<"completed">>, St);
+responses_to_chat(#{type := <<"chunk">>, data := #{<<"type">> := T}}, St) when
+    T =:= <<"chunk">>
+->
+    %% A self-named "chunk" would recurse forever; fail closed.
+    {error, translate_unsupported, St};
+responses_to_chat(#{type := <<"chunk">>, data := #{<<"type">> := T} = D}, St) ->
+    %% Event-line-less dialect: sse_events/2 labels these "chunk"; the
+    %% inner type carries the real event name.
+    responses_to_chat(#{type => T, data => D}, St);
+responses_to_chat(#{type := _}, St) ->
+    {ok, [], St}.
+
+responses_chat_thinking(D, St) ->
+    case maps:get(<<"delta">>, D, undefined) of
+        C when is_binary(C), C =/= <<>> ->
+            {Role, St1} = chat_ensure_role(St),
+            case emit_chat_first_delta(<<"reasoning_content">>, C, St1) of
+                {ok, Frames, St2} -> {ok, Role ++ Frames, St2#sse_st{reasoning_seen = true}};
+                Other -> Other
+            end;
+        _ ->
+            {ok, [], St}
+    end.
+
+responses_chat_text(C, St) ->
+    {Role, St1} = chat_ensure_role(St),
+    case emit_chat_first_delta(<<"content">>, C, St1) of
+        {ok, Frames, St2} -> {ok, Role ++ Frames, St2#sse_st{text_seen = true}};
+        Other -> Other
+    end.
+
+%% Reduced dialect: the message/reasoning item arrives whole at
+%% output_item.done with no deltas. Recover it once; a second delivery
+%% (or one after deltas) is a no-op, mirroring the anthropic mapper.
+responses_chat_done_text(_Item, #sse_st{text_seen = true} = St) ->
+    {ok, [], St};
+responses_chat_done_text(Item, St) ->
+    case responses_item_text(Item, <<"output_text">>, <<"content">>) of
+        <<>> -> {ok, [], St};
+        Text -> responses_chat_text(Text, St)
+    end.
+
+responses_chat_done_reasoning(_Item, #sse_st{reasoning_seen = true} = St) ->
+    {ok, [], St};
+responses_chat_done_reasoning(Item, St) ->
+    Text =
+        case responses_item_text(Item, <<"summary_text">>, <<"summary">>) of
+            <<>> -> responses_item_text(Item, <<"reasoning_text">>, <<"content">>);
+            Summary -> Summary
+        end,
+    case Text of
+        <<>> -> {ok, [], St};
+        _ -> responses_chat_thinking(#{<<"delta">> => Text}, St)
+    end.
+
+%% A dialect that omits response.created still owes the chat client its
+%% role delta before the first content/reasoning/tool frame.
+chat_ensure_role(#sse_st{role_sent = true} = St) ->
+    {[], St};
+chat_ensure_role(St) ->
+    %% The synthesized id/created/model must be STORED, not just used:
+    %% every later chunk reads them from the state, and a regenerated id
+    %% per chunk would make one stream look like many.
+    Id = bin_or(St#sse_st.msg_id, chat_synthetic_id()),
+    Created = created_now(St),
+    Model = bin_or(St#sse_st.model, <<"unknown">>),
+    Chunk = #{
+        <<"id">> => Id,
+        <<"object">> => <<"chat.completion.chunk">>,
+        <<"created">> => Created,
+        <<"model">> => Model,
+        <<"choices">> => [
+            #{<<"index">> => 0, <<"delta">> => #{<<"role">> => <<"assistant">>}}
+        ]
+    },
+    {[chat_frame(Chunk)], St#sse_st{
+        role_sent = true, msg_id = Id, created = Created, model = Model
+    }}.
+
+%% One complete chat tool_call chunk. Emitted at arguments.done and
+%% again at output_item.done in some dialects; the closed flag makes the
+%% second call a no-op. The chat index is the per-stream tool ORDINAL
+%% (tool_seq), never the provider's output_index (C5: separate index
+%% spaces), and the name must be known — a nameless call is refused.
+responses_chat_tool_emit(Key, Name0, Args0, St) ->
+    case maps:get(Key, St#sse_st.tools, undefined) of
+        #tool_acc{closed = true} ->
+            {ok, [], St};
+        _ ->
+            case responses_pending(Key, St) of
+                {error, _, _, _} = Err ->
+                    Err;
+                {TA, St1} ->
+                    Name = first_defined(Name0, TA#tool_acc.name),
+                    Args = responses_tool_args(Args0, TA),
+                    Added =
+                        case is_binary(Args0) andalso Args0 =/= <<>> of
+                            true -> max(0, byte_size(Args0) - TA#tool_acc.args_bytes);
+                            false -> 0
+                        end,
+                    Total = St1#sse_st.total_args + Added,
+                    case
+                        is_binary(Name) andalso
+                            Name =/= <<>> andalso
+                            byte_size(Args) =< tool_cap(per_call) andalso
+                            Total =< tool_cap(total) andalso
+                            valid_tool_args(Args)
+                    of
+                        false ->
+                            {error, translate_unsupported, St1};
+                        true ->
+                            ChatIdx = St1#sse_st.tool_seq,
+                            Id = bin_or(
+                                first_defined(TA#tool_acc.id, undefined), tool_synthetic_id()
+                            ),
+                            Entry = #{
+                                <<"index">> => ChatIdx,
+                                <<"id">> => Id,
+                                <<"type">> => <<"function">>,
+                                <<"function">> => #{
+                                    <<"name">> => Name,
+                                    <<"arguments">> => Args
+                                }
+                            },
+                            TA1 = TA#tool_acc{
+                                id = Id,
+                                name = Name,
+                                closed = true,
+                                chat_index = ChatIdx,
+                                args = [],
+                                args_bytes = 0
+                            },
+                            St2 = St1#sse_st{
+                                tools = (St1#sse_st.tools)#{Key => TA1},
+                                pending_tools = maps:remove(Key, St1#sse_st.pending_tools),
+                                tool_seq = ChatIdx + 1,
+                                total_args = Total
+                            },
+                            {Role, St3} = chat_ensure_role(St2),
+                            {ok, Role ++ [chat_tool_call_frame(Entry, St3)], St3}
+                    end
+            end
+    end.
+
+responses_chat_terminal(D, Kind, St) ->
+    Resp = responses_response_map(D),
+    Usage0 = maps:get(<<"usage">>, Resp, #{}),
+    Usage =
+        case is_map(Usage0) of
+            true -> Usage0;
+            _ -> #{}
+        end,
+    St1 = merge_tokens(
+        St,
+        int_or_undef(maps:get(<<"input_tokens">>, Usage, undefined)),
+        int_or_undef(maps:get(<<"output_tokens">>, Usage, undefined))
+    ),
+    case map_size(St1#sse_st.pending_tools) of
+        0 ->
+            FR = responses_chat_stop(Kind, Resp, St1),
+            Finish = #{
+                <<"id">> => bin_or(St1#sse_st.msg_id, chat_synthetic_id()),
+                <<"object">> => <<"chat.completion.chunk">>,
+                <<"created">> => created_now(St1),
+                <<"model">> => bin_or(St1#sse_st.model, <<"unknown">>),
+                <<"choices">> => [
+                    #{<<"index">> => 0, <<"delta">> => #{}, <<"finish_reason">> => FR}
+                ]
+            },
+            {UsageFrames, St2} = chat_pending_usage(St1),
+            {ok, [chat_frame(Finish)] ++ UsageFrames ++ [<<"data: [DONE]\n\n">>],
+                St2#sse_st{finish_sent = true, finish_reason = FR, terminal_sent = true}};
+        _ ->
+            %% Terminated with buffered arguments that never got a .done:
+            %% a half call must never be emitted.
+            {error, translate_unsupported, St1}
+    end.
+
+responses_chat_stop(_, _Resp, #sse_st{tool_seq = N}) when N > 0 ->
+    <<"tool_calls">>;
+responses_chat_stop(<<"incomplete">>, Resp, _St) ->
+    case maps:get(<<"incomplete_details">>, Resp, #{}) of
+        #{<<"reason">> := <<"max_output_tokens">>} -> <<"length">>;
+        #{<<"reason">> := <<"content_filter">>} -> <<"content_filter">>;
+        _ -> <<"stop">>
+    end;
+responses_chat_stop(_, _Resp, _St) ->
+    <<"stop">>.
+
+%%%-------------------------------------------------------------------
 %%% finalize_sse/3 — exactly one terminator
 %%%-------------------------------------------------------------------
 
@@ -5348,6 +5675,11 @@ finalize_sse(_ClientProto, _Reason, #sse_st{terminal_sent = true} = St) ->
 finalize_sse(_ClientProto, disconnect, St) ->
     %% Frames are discarded — the socket cannot receive them.
     {ok, [], St#sse_st{terminal_sent = true}};
+finalize_sse(openai_chat, normal, #sse_st{pending_tools = Pending} = St) when Pending =/= #{} ->
+    %% EOF with tool arguments that never got a .done (a responses
+    %% provider cut mid-call): the finish chunk must not follow a half
+    %% call, exactly like the open_tool case below.
+    finalize_sse(openai_chat, {error, upstream, <<"stream ended inside a tool call">>}, St);
 finalize_sse(openai_chat, normal, #sse_st{open_tool = Open} = St) when Open =/= undefined ->
     %% EOF inside a tool call (upstream cut): fragments may already be
     %% out; the finish chunk must NOT follow a truncated call (C5) —
@@ -5359,16 +5691,25 @@ finalize_sse(openai_chat, normal, St) ->
             true ->
                 {[], St};
             false ->
+                %% EOF without a terminal event: the finish reason must
+                %% still reflect what streamed — a call that already went
+                %% out ends in tool_calls, never a bare stop (the client
+                %% would not execute it).
+                FR =
+                    case St#sse_st.tool_seq of
+                        N when N > 0 -> <<"tool_calls">>;
+                        _ -> <<"stop">>
+                    end,
                 Chunk = #{
                     <<"id">> => bin_or(St#sse_st.msg_id, chat_synthetic_id()),
                     <<"object">> => <<"chat.completion.chunk">>,
                     <<"created">> => created_now(St),
                     <<"model">> => bin_or(St#sse_st.model, <<"unknown">>),
                     <<"choices">> => [
-                        #{<<"index">> => 0, <<"delta">> => #{}, <<"finish_reason">> => <<"stop">>}
+                        #{<<"index">> => 0, <<"delta">> => #{}, <<"finish_reason">> => FR}
                     ]
                 },
-                {[chat_frame(Chunk)], St#sse_st{finish_sent = true}}
+                {[chat_frame(Chunk)], St#sse_st{finish_sent = true, finish_reason = FR}}
         end,
     {UsageFrames, St2} = chat_pending_usage(St1),
     {ok, FinishFrames ++ UsageFrames ++ [<<"data: [DONE]\n\n">>], St2#sse_st{terminal_sent = true}};

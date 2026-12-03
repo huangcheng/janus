@@ -756,31 +756,67 @@ pick_from_routes(
                         true -> {error, {all_cooling, remaining_cooldown_ms(Routes1, Cool, Now)}}
                     end;
                 _ ->
-                    %% Preference among PICKABLE routes only (see
-                    %% prefer_proto_routes/2): falls back to all of
-                    %% them when no same-protocol route is pickable.
-                    Available = prefer_proto_routes(Available0b, Opts),
-                    case pick_usable_route(PickKey, Available, Cool, Cursors, Now, Inflight, Lat) of
-                        {ok, _} = Ok ->
-                            Ok;
-                        {error, Reason} = Err ->
+                    %% routing.entitlement_strict is a HARD filter, so it
+                    %% runs BEFORE the same-protocol preference: a
+                    %% preferred chat route whose keys are all denied
+                    %% must not hide an entitled responses route behind
+                    %% the preference (the request would be refused while
+                    %% a translatable route could serve it).
+                    {Available0c, EntBlocked} =
+                        case janus_config:entitlement_strict() of
+                            true ->
+                                lists:partition(
+                                    fun(R) -> not route_entitlement_blocked(PickKey, R) end,
+                                    Available0b
+                                );
+                            false ->
+                                {Available0b, []}
+                        end,
+                    case {Available0c, EntBlocked} of
+                        {[], [_ | _]} ->
+                            First = hd(EntBlocked),
+                            #{provider_id := ProviderId} = First,
+                            _ = bump_stat(entitlement_refused),
                             logger:warning(#{
-                                what => janus_lb_no_usable_route,
-                                pick_key => PickKey,
-                                reason => Reason,
-                                candidates => length(Available)
+                                what => janus_entitlement_refused,
+                                provider => ProviderId,
+                                model => upstream_model_name(PickKey, First),
+                                excluded => length(EntBlocked)
                             }),
-                            case Reason of
-                                all_cooling ->
-                                    {error,
-                                        {all_cooling,
-                                            remaining_cooldown_ms(Available, Cool, Now)}};
-                                _ ->
-                                    Err
+                            {error,
+                                {entitlement_unavailable, ProviderId,
+                                    upstream_model_name(PickKey, First)}};
+                        _ ->
+                            %% Preference among PICKABLE routes only (see
+                            %% prefer_proto_routes/2): falls back to all of
+                            %% them when no same-protocol route is pickable.
+                            Available = prefer_proto_routes(Available0c, Opts),
+                            case pick_usable_route(
+                                PickKey, Available, Cool, Cursors, Now, Inflight, Lat
+                            ) of
+                                {ok, _} = Ok ->
+                                    Ok;
+                                {error, Reason} = Err ->
+                                    logger:warning(#{
+                                        what => janus_lb_no_usable_route,
+                                        pick_key => PickKey,
+                                        reason => Reason,
+                                        candidates => length(Available)
+                                    }),
+                                    case Reason of
+                                        all_cooling ->
+                                            {error,
+                                                {all_cooling,
+                                                    remaining_cooldown_ms(
+                                                        Available, Cool, Now
+                                                    )}};
+                                        _ ->
+                                            Err
+                                    end
                             end
                     end
             end
-            end
+        end
     end.
 
 %% Video-input leg filter (v0.4). `require_video` in the pick opts (set by

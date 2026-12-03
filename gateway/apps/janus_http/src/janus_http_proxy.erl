@@ -785,6 +785,17 @@ stream_blocked_after_knobs(anthropic_messages, Map) ->
                 not has_computer_use_tool(Map) andalso
                 janus_protocol_translate:stream_translate_tools_only(anthropic_messages, Map)
         );
+stream_blocked_after_knobs(openai_chat, Map) ->
+    %% Same overlay as the anthropic client: a tools-only request rides
+    %% the translate path when the knob is on, so it must not be biased
+    %% away from a responses-only route as "blocked".
+    Blocked = janus_protocol_translate:stream_translate_blocked(openai_chat, Map),
+    Blocked andalso
+        not (
+            tools_stream_translate_enabled() andalso
+                not has_computer_use_tool(Map) andalso
+                janus_protocol_translate:stream_translate_tools_only(openai_chat, Map)
+        );
 stream_blocked_after_knobs(ClientProto, Map) ->
     janus_protocol_translate:stream_translate_blocked(ClientProto, Map).
 
@@ -1144,8 +1155,13 @@ translatable_stream_pair(anthropic_messages, openai_chat) -> true;
 %% Provider-Responses -> Anthropic client (2026-11-21). TOOLS ride the
 %% translate.tools knob like the chat-provider pair; vision does NOT
 %% translate on this pair (no request mapper), so image requests stay
-%% same-protocol. Chat clients keep the pre-flight 400.
+%% same-protocol.
 translatable_stream_pair(anthropic_messages, openai_responses) -> true;
+%% Provider-Responses -> Chat client (2026-12-03): responses_to_chat/2
+%% re-frames the stream, so a chat client can use a responses-only
+%% listing. Tools ride the translate.tools knob; vision stays
+%% same-protocol as on the anthropic pair.
+translatable_stream_pair(openai_chat, openai_responses) -> true;
 translatable_stream_pair(_, _) -> false.
 
 %% Phase-2: the provider protocols the ->responses stream emitters
