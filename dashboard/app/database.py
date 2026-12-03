@@ -728,6 +728,11 @@ INSERT INTO entitlement_codes (provider, match_status, code_keyword, outcome, ke
   -- the bare product.*not.*activate shape is forbidden (it matches
   -- "activation not required").
   ('', 'regex', 'product (is )?not activated|products? not activated|未开通|not entitled|product.*未开通', 'deny', FALSE),
+  -- Model-not-found wording (any provider): a probe 400 "Unsupported
+  -- model" used to fall through to the default input_shape fail-open
+  -- (status ok, http 400), which kept an uncallable listing visible and
+  -- routable. Distinct from "unsupported operation" below.
+  ('', 'regex', 'unsupported model|model not found|no such model|model does not exist', 'deny', FALSE),
   -- input_shape wording (any provider): NOT deny evidence by themselves
   ('', 'regex', 'no permission|unsupported operation for this model|unsupported operation', 'input_shape', FALSE),
   -- 429 balance wording fallback (any provider); unmatched 429 defaults
