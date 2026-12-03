@@ -1520,6 +1520,61 @@ async def put_files_settings(request: Request, user: dict = Depends(require_auth
 
 
 # ---------------------------------------------------------------------------
+# Entitlement gates (2026-12-03). Both DEFAULT OFF and both change what
+# clients see, so they are explicit operator decisions, never inferred:
+#   hide_unentitled — /v1/models omits a name whose every enabled key on
+#                     every route/listing carries a fresh deny/balance/
+#                     broken mark (one entitled key keeps it; a name with
+#                     no candidate at all is never hidden).
+#   strict           — the request path refuses dispatch with 503
+#                     `model_entitlement_unavailable` instead of failing
+#                     open onto a denied key. The walk still tries other
+#                     routes/names first.
+# The gateway reads both from the `entitlement` settings group through
+# persistent_term, so a PUT bumps the generation.
+# ---------------------------------------------------------------------------
+
+_ENTITLEMENT_DEFAULTS = {"hide_unentitled": False, "strict": False}
+
+
+@router.get("/entitlement")
+async def get_entitlement_settings(user: dict = Depends(require_auth)):
+    row = await database.fetchrow("SELECT value FROM settings WHERE key = 'entitlement'")
+    stored = _parse_stored_json(row["value"], "entitlement") if row else None
+    cfg = dict(_ENTITLEMENT_DEFAULTS)
+    if isinstance(stored, dict):
+        for k in cfg:
+            if isinstance(stored.get(k), bool):
+                cfg[k] = stored[k]
+    return {"source": "db" if stored is not None else "default", "config": cfg}
+
+
+@router.put("/entitlement")
+async def put_entitlement_settings(request: Request, user: dict = Depends(require_auth)):
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise _err(400, "invalid", "body must be an object")
+    unknown = set(body) - set(_ENTITLEMENT_DEFAULTS)
+    if unknown:
+        raise _err(400, "invalid", f"unknown entitlement settings: {sorted(unknown)}")
+    for k, v in body.items():
+        if not isinstance(v, bool):
+            raise _err(400, "invalid", f"{k} must be a boolean")
+    async with database.transaction() as tx:
+        row = await tx.fetchrow("SELECT value FROM settings WHERE key = 'entitlement' FOR UPDATE")
+        current = _parse_stored_json(row["value"], "entitlement") if row else None
+        cfg = {**_ENTITLEMENT_DEFAULTS, **(current if isinstance(current, dict) else {}), **body}
+        await tx.execute(
+            "INSERT INTO settings (key, value) VALUES ('entitlement', $1) "
+            "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+            json.dumps(cfg),
+        )
+        gen = await database.bump_generation(tx)
+    audit.log("settings.entitlement", "entitlement", f"gen={gen} {body}")
+    return {"config": cfg, "generation": gen}
+
+
+# ---------------------------------------------------------------------------
 # v2.2 Part B: the egress-token-policy knob (settings key
 # `dash.egress_policy`, JSON {"enabled": bool}). DASHBOARD-ONLY — the
 # gateways never consume it, so no generation bump. Env

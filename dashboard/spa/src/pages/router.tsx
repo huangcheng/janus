@@ -525,6 +525,79 @@ function DeadBindingsCard({ onChanged }: { onChanged: () => void }) {
   )
 }
 
+type EntitlementGates = { hide_unentitled: boolean; strict: boolean }
+
+/** The two entitlement gates, both default OFF and both client-visible.
+ *
+ *  Availability is derived per (provider, listing, key): a name stays
+ *  advertised while ONE enabled key on one of its routes or listings is
+ *  eligible, however many sibling keys are denied, and a name with no
+ *  candidate at all is never hidden. `hide_unentitled` applies that to
+ *  /v1/models; `strict` refuses dispatch (503 model_entitlement_unavailable)
+ *  instead of failing open onto a denied key. Nothing is written to the
+ *  catalog: a new key or a console activation restores a name on the next
+ *  carrier reload. */
+function EntitlementGatesCard() {
+  const [cfg, setCfg] = useState<EntitlementGates | null>(null)
+  useEffect(() => {
+    api<{ config: EntitlementGates }>("/settings/entitlement")
+      .then((r) => setCfg(r.config))
+      .catch(() => setCfg(null))
+  }, [])
+  const flip = async (k: keyof EntitlementGates) => {
+    if (!cfg) return
+    const prev = cfg
+    const next = { ...cfg, [k]: !cfg[k] }
+    setCfg(next)
+    try {
+      await api("/settings/entitlement", { method: "PUT", body: { [k]: next[k] } })
+      toast.success(`Entitlement gate updated: ${k} = ${String(next[k])}`)
+    } catch (e: any) {
+      setCfg(prev)
+      toast.error(e.message)
+    }
+  }
+  return (
+    <Card className="w-full overflow-hidden">
+      <CardHeader className="border-b">
+        <CardTitle>Entitlement gates</CardTitle>
+        <CardDescription>
+          Both default off. One entitled key keeps a name visible and routable; only a name
+          whose every enabled key is freshly denied is affected.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="flex flex-wrap items-center gap-x-8 gap-y-3">
+        <div className="flex items-center gap-3">
+          <Button
+            size="xs"
+            variant={cfg?.hide_unentitled ? "secondary" : "outline"}
+            disabled={!cfg}
+            onClick={() => flip("hide_unentitled")}
+          >
+            {cfg?.hide_unentitled ? "Hidden from /v1/models" : "Listed in /v1/models"}
+          </Button>
+          <span className="text-xs text-muted-foreground">
+            hide names no entitled key can serve
+          </span>
+        </div>
+        <div className="flex items-center gap-3">
+          <Button
+            size="xs"
+            variant={cfg?.strict ? "secondary" : "outline"}
+            disabled={!cfg}
+            onClick={() => flip("strict")}
+          >
+            {cfg?.strict ? "Strict: refuse dispatch" : "Fail-open: dispatch anyway"}
+          </Button>
+          <span className="text-xs text-muted-foreground">
+            answer 503 instead of sending into a denied key
+          </span>
+        </div>
+      </CardContent>
+    </Card>
+  )
+}
+
 export function RouterPage() {
   const [models, setModels] = useState<Model[]>([])
   const [providers, setProviders] = useState<Provider[]>([])
@@ -740,6 +813,7 @@ export function RouterPage() {
     >
       {error && <ErrorFlash message={error} />}
       <DeadBindingsCard onChanged={load} />
+      <EntitlementGatesCard />
       <Card className="flex h-fit max-h-full w-full flex-col self-start overflow-hidden">
         <CardHeader className="border-b">
           <CardTitle>Bindings</CardTitle>
