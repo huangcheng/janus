@@ -1262,7 +1262,7 @@ do_reply_pick_error(ClientProto, Req, State, {entitlement_unavailable, ProviderI
     Provider = provider_label(ProviderId),
     Msg = iolist_to_binary([
         "every enabled key for '", Upstream, "' on provider ", Provider,
-        "' is denied by the entitlement matrix; activate the product or add "
+        " is denied by the entitlement matrix; activate the product or add "
         "an entitled key (Router > Dead listings)"
     ]),
     janus_http_proxy:reply_err(
