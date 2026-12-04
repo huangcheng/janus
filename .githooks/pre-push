@@ -50,7 +50,7 @@ REFS="$(mktemp -t janus-ocr-refs-XXXXXX)"
 cat >"$REFS"
 trap 'rm -f "$REFS"' EXIT
 
-while IFS= read -r local_ref local_sha remote_ref remote_sha || [[ -n "${local_ref:-}" ]]; do
+while IFS=$' \t' read -r local_ref local_sha remote_ref remote_sha || [[ -n "${local_ref:-}" ]]; do
   [[ -n "${local_ref:-}" ]] || continue
 
   # Delete refs: nothing to audit.
