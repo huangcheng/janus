@@ -282,6 +282,13 @@ init([]) ->
         [named_table, set, public, {write_concurrency, true}],
         Heir
     ),
+    %% Refusal-log throttle state: heir'd like its siblings so an LB
+    %% restart keeps the window (and never races a lazy ets:new).
+    _ = ensure_tab(
+        ?REFUSAL_LOG_TAB,
+        [named_table, set, public, {write_concurrency, true}],
+        Heir
+    ),
     Latency = ensure_tab(
         ?LATENCY,
         [named_table, set, public, {read_concurrency, true}, {write_concurrency, true}],
@@ -1133,7 +1140,7 @@ refusal_log_allowed(Key, NowMs, Last) when is_map(Last) ->
 log_entitlement_refused(ProviderId, Model, Excluded) ->
     Key = {ProviderId, Model},
     NowMs = erlang:monotonic_time(millisecond),
-    Tab = ensure_refusal_log_tab(),
+    Tab = ?REFUSAL_LOG_TAB,
     {Last, Suppressed0} =
         case ets:lookup(Tab, Key) of
             [{Key, L, S}] -> {L, S};
@@ -1152,15 +1159,6 @@ log_entitlement_refused(ProviderId, Model, Excluded) ->
 
 maybe_map(_Key, undefined) -> #{};
 maybe_map(Key, LastMs) -> #{Key => LastMs}.
-
--spec ensure_refusal_log_tab() -> ets:tid() | atom().
-ensure_refusal_log_tab() ->
-    case ets:whereis(?REFUSAL_LOG_TAB) of
-        undefined ->
-            ets:new(?REFUSAL_LOG_TAB, [named_table, set, public, {write_concurrency, true}]);
-        _ ->
-            ?REFUSAL_LOG_TAB
-    end.
 
 %% Bounded: the key space is {provider, model} pairs, small in practice,
 %% but a retiring catalog must not leave rows behind forever. Drop the

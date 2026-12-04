@@ -88,11 +88,6 @@ node_page(Limit) when is_integer(Limit), Limit >= 0 ->
         total => Total
     }.
 
-%% The dashboard stores this as gateway_log_events.node and the pool
-%% rows key on it, so it must be UNIQUE PER MACHINE. Every fleet member
-%% is named `janus@<host>`, so the distinguishing part is the HOST, not
-%% the `janus` prefix (which would collapse every worker into one
-%% pseudo-node). A name without `@` is already unique.
 %% Boot time of the live ring. The gen_server publishes it at init; a
 %% page built where the ring is not running (not possible in production,
 %% defensive in eunit) falls back to now.
@@ -105,6 +100,11 @@ boot_time() ->
             erlang:system_time(second)
     end.
 
+%% The dashboard stores this as gateway_log_events.node and the pool
+%% rows key on it, so it must be UNIQUE PER MACHINE. Every fleet member
+%% is named `janus@<host>`, so the distinguishing part is the HOST, not
+%% the `janus` prefix (which would collapse every worker into one
+%% pseudo-node). A name without `@` is already unique.
 -spec short_node_name(node() | binary()) -> binary().
 short_node_name(N) when is_atom(N) ->
     short_node_name(atom_to_binary(N, utf8));
@@ -168,7 +168,7 @@ relay_pages_over(Nodes, Limit, RpcFun, BudgetMs) ->
         lists:foldl(
             fun(Node, {Acc, Remaining}) ->
                 Now = erlang:monotonic_time(millisecond),
-                case Now >= Deadline of
+                case Now >= Deadline orelse Remaining =< 0 of
                     true ->
                         {Acc, 0};
                     false ->

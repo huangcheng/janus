@@ -141,6 +141,19 @@ relay_fair_share_test() ->
     end,
     ok.
 
+%% Review finding: once the budget is exhausted the remaining workers
+%% take the "deadline passed" branch, which zeroes Remaining; a later
+%% iteration must never divide by it. Pin the degenerate shapes.
+relay_degenerate_shapes_test() ->
+    Never = fun(_N, _L, _M, _T) -> {badrpc, timeout} end,
+    ?assertEqual([], janus_log_tail:relay_pages_over([], 10, Never, 1000)),
+    ?assertEqual([], janus_log_tail:relay_pages_over(['janus@w1'], 10, Never, 0)),
+    %% Budget 0 with several workers: every one is past the deadline.
+    ?assertEqual(
+        [], janus_log_tail:relay_pages_over(['janus@w1', 'janus@w2', 'janus@w3'], 10, Never, 0)
+    ),
+    ok.
+
 %% OCR finding: with N workers each allowed RELAY_RPC_TIMEOUT_MS, a
 %% partitioned fleet would stall /stats/logs for N * timeout. The total
 %% fan-out must be bounded by a deadline, not by the worker count.

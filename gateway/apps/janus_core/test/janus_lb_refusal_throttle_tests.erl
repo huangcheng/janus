@@ -45,24 +45,34 @@ empty_map_must_not_match_everything_test() ->
 wrapper_test_() ->
     {setup, fun wrapper_setup/0, fun wrapper_cleanup/1,
         {inorder, [
+            fun wrapper_table_is_heir_owned_like_its_siblings/0,
             fun wrapper_logs_once_per_key_per_window/0,
             fun wrapper_never_touches_the_counter/0,
             fun wrapper_table_is_bounded/0
         ]}}.
 
 wrapper_setup() ->
-    %% The table is created lazily by the wrapper (same owner rules as
-    %% the other janus_lb tables); make sure none leaks from another test.
-    catch ets:delete(janus_lb_refusal_log),
-    catch ets:delete(janus_lb_ent_stats),
-    ets:new(janus_lb_ent_stats, [named_table, public, {write_concurrency, true}]),
+    %% Start the real gen_server: the throttle table must live and die
+    %% with the LB exactly like its six sibling tables (heir'd), never
+    %% be created lazily by whichever caller gets there first.
+    {ok, Lb} = janus_lb:start_link(),
+    catch ets:delete_all_objects(janus_lb_refusal_log),
+    Lb.
+
+wrapper_cleanup(Lb) ->
+    logger:set_primary_config(level, debug),
+    catch gen_server:stop(Lb),
     ok.
 
-wrapper_cleanup(_) ->
-    logger:set_primary_config(level, debug),
-    catch ets:delete(janus_lb_refusal_log),
-    catch ets:delete(janus_lb_ent_stats),
-    ok.
+%% The table exists BEFORE any refusal is logged, and is owned by the
+%% LB (or its heir), not by the first caller.
+wrapper_table_is_heir_owned_like_its_siblings() ->
+    ?assertNotEqual(undefined, ets:whereis(janus_lb_refusal_log)),
+    ?assertEqual(0, ets:info(janus_lb_refusal_log, size)),
+    Owner = ets:info(janus_lb_refusal_log, owner),
+    Heir = ets:info(janus_lb_refusal_log, heir),
+    ?assert(Owner =/= self()),
+    ?assert(Owner =/= undefined orelse Heir =/= undefined).
 
 %% Capture the warning this process would emit.
 capture_warnings(Fun) ->
