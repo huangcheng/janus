@@ -83,6 +83,13 @@ database, not in git.
 Keep application modules small enough for OCR full-file review, and
 do not compensate by exploding the tree into tiny one-helper files.
 
+- **Never grow a file to thousands of lines. No exceptions, no
+  allowlist growth.** A 6000-line module is a failure state, not a
+  style choice: if an edit would push a file past ~1500 lines, peel
+  at a natural seam FIRST (characterization EUnit on the exported
+  seam, one peel per commit), then make the change in the right
+  module. Never add new responsibility to a file already over the
+  soft budget.
 - **Soft target ≤ ~1500 lines** for new or actively edited `.erl` /
   dashboard `.py` modules. Prefer staying under **2500** (CI soft
   warn). **Hard fail at 4000** — OCR skips as `too_large`
@@ -100,9 +107,11 @@ do not compensate by exploding the tree into tiny one-helper files.
   seam **before** the peel; thin re-exports from the old module are
   OK for one transition; **one peel per commit** so OCR reviews each
   extraction; remove allowlist entries once under the hard budget.
-- Later peels (same budget): `janus_protocol_translate`,
-  `janus_worker_pool`, `janus_auto`, and oversized dashboard modules
-  listed in `scripts/verification/line_budget_allowlist.txt`.
+- The allowlist is SHRINK-ONLY: it exists to retire the two legacy
+  giants (`janus_protocol_translate`, `janus_worker_pool`), never to
+  admit new entries. Later peels (same budget): `janus_auto` and
+  oversized dashboard modules currently listed in
+  `scripts/verification/line_budget_allowlist.txt`.
 
 ## Verification
 
