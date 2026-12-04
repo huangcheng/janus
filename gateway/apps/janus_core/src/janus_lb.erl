@@ -52,7 +52,10 @@
     lat_verdict/4,
     %% Entitlement carrier observability (spec Part B/C)
     bump_stat/1,
-    stats/0
+    stats/0,
+    %% Refusal-log throttle (pure seam + stateful wrapper; eunit).
+    refusal_log_allowed/3,
+    log_entitlement_refused/3
 ]).
 -export([
     init/1,
@@ -71,6 +74,13 @@
 -define(LATENCY, janus_lb_latency).
 -define(ATTEMPTS, janus_lb_attempts).
 -define(DEFAULT_COOLDOWN_MS, 5000).
+%% Entitlement-refused WARNING throttle: one line per {provider, model}
+%% per window. In production the unthrottled warning flooded the
+%% master's log ring (~3600 lines/24h for two models). Counters and the
+%% refusal are untouched; only the log line is throttled.
+-define(REFUSAL_LOG_WINDOW_MS, 60_000).
+-define(REFUSAL_LOG_TAB, janus_lb_refusal_log).
+-define(REFUSAL_LOG_MAX_KEYS, 1000).
 %% Expiry sweeper tick (spec §4.2: "on snapshot build and <=1s tick").
 -define(SWEEP_MS, 1000).
 -define(AUTH_COOLDOWN_MS, 60000).
@@ -777,12 +787,9 @@ pick_from_routes(
                             First = hd(EntBlocked),
                             #{provider_id := ProviderId} = First,
                             _ = bump_stat(entitlement_refused),
-                            logger:warning(#{
-                                what => janus_entitlement_refused,
-                                provider => ProviderId,
-                                model => upstream_model_name(PickKey, First),
-                                excluded => length(EntBlocked)
-                            }),
+                            ok = log_entitlement_refused(
+                                ProviderId, upstream_model_name(PickKey, First), length(EntBlocked)
+                            ),
                             {error,
                                 {entitlement_unavailable, ProviderId,
                                     upstream_model_name(PickKey, First)}};
@@ -870,12 +877,9 @@ pick_usable_route(PickKey, Candidates, Cool, Cursors, Now, Inflight, Lat) ->
             First = hd(Blocked),
             #{provider_id := ProviderId} = First,
             _ = bump_stat(entitlement_refused),
-            logger:warning(#{
-                what => janus_entitlement_refused,
-                provider => ProviderId,
-                model => upstream_model_name(PickKey, First),
-                excluded => length(Blocked)
-            }),
+            ok = log_entitlement_refused(
+                ProviderId, upstream_model_name(PickKey, First), length(Blocked)
+            ),
             {error, {entitlement_unavailable, ProviderId, upstream_model_name(PickKey, First)}};
         [] ->
             {error, classify_key_failures(Candidates, Cool, Now)};
@@ -982,12 +986,7 @@ select_key(PickKey, #{provider_id := ProviderId} = Route, Cool, Cursors, Now) ->
                     %% if the carrier changed between the two reads.
                     %% Refuse rather than send into a known-fail.
                     _ = bump_stat(entitlement_refused),
-                    logger:warning(#{
-                        what => janus_entitlement_refused,
-                        provider => ProviderId,
-                        model => Upstream,
-                        excluded => length(Keys0)
-                    }),
+                    ok = log_entitlement_refused(ProviderId, Upstream, length(Keys0)),
                     {error, {entitlement_unavailable, ProviderId, Upstream}};
                 false ->
                     %% Zero-eligible fail-open: the matrix is advisory;
@@ -1110,6 +1109,81 @@ stats() ->
     catch
         _:_ -> #{}
     end.
+
+%% Pure throttle decision for one key at time NowMs. {true, NewLast}
+%% when this occurrence may log (key unseen, or window elapsed), else
+%% {false, Last} unchanged. Emptiness is decided with map_size/1 — a
+%% `#{}` pattern would match every map.
+-spec refusal_log_allowed(term(), integer(), map()) -> {boolean(), map()}.
+refusal_log_allowed(Key, NowMs, Last) when is_map(Last) ->
+    case Last of
+        #{Key := PrevMs} when NowMs - PrevMs < ?REFUSAL_LOG_WINDOW_MS ->
+            {false, Last};
+        _ ->
+            {true, Last#{Key => NowMs}}
+    end.
+
+%% The warning the three refusal sites used to emit inline, now
+%% throttled per {ProviderId, Model} to one line per window. Bumps NO
+%% counter — the call sites keep their own `bump_stat(entitlement_refused)`
+%% so the counter stays exact on every refusal, logged or not. On a
+%% suppressed occurrence the NEXT logged line carries how many were
+%% held back, so the operator still sees the true volume.
+-spec log_entitlement_refused(term(), binary(), integer()) -> ok.
+log_entitlement_refused(ProviderId, Model, Excluded) ->
+    Key = {ProviderId, Model},
+    NowMs = erlang:monotonic_time(millisecond),
+    Tab = ensure_refusal_log_tab(),
+    {Last, Suppressed0} =
+        case ets:lookup(Tab, Key) of
+            [{Key, L, S}] -> {L, S};
+            [] -> {undefined, 0}
+        end,
+    case refusal_log_allowed(Key, NowMs, maybe_map(Key, Last)) of
+        {true, NewLast} ->
+            _ = ets:insert(Tab, {Key, maps:get(Key, NewLast), 0}),
+            trim_refusal_log(Tab),
+            Warn0 = refusal_warning(ProviderId, Model, Excluded),
+            logger:warning(Warn0#{suppressed_since_last => Suppressed0});
+        {false, _} ->
+            _ = ets:update_counter(Tab, Key, {3, 1}, {Key, NowMs, 0}),
+            ok
+    end.
+
+maybe_map(_Key, undefined) -> #{};
+maybe_map(Key, LastMs) -> #{Key => LastMs}.
+
+-spec ensure_refusal_log_tab() -> ets:tid() | atom().
+ensure_refusal_log_tab() ->
+    case ets:whereis(?REFUSAL_LOG_TAB) of
+        undefined ->
+            ets:new(?REFUSAL_LOG_TAB, [named_table, set, public, {write_concurrency, true}]);
+        _ ->
+            ?REFUSAL_LOG_TAB
+    end.
+
+%% Bounded: the key space is {provider, model} pairs, small in practice,
+%% but a retiring catalog must not leave rows behind forever. Drop the
+%% oldest when over the cap.
+trim_refusal_log(Tab) ->
+    case ets:info(Tab, size) > ?REFUSAL_LOG_MAX_KEYS of
+        true ->
+            Oldest =
+                ets:foldl(
+                    fun({_, _, S} = Row, Acc) when S =< element(3, Acc) -> Row;
+                        (_, Acc) -> Acc
+                    end,
+                    {undefined, undefined, infinity},
+                    Tab
+                ),
+            _ = ets:delete(Tab, element(1, Oldest)),
+            ok;
+        false ->
+            ok
+    end.
+
+refusal_warning(ProviderId, Model, Excluded) ->
+    #{what => janus_entitlement_refused, provider => ProviderId, model => Model, excluded => Excluded}.
 
 catalog_generation_ok(Opts) ->
     case janus_catalog:get() of

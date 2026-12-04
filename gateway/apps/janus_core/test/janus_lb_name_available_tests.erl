@@ -121,7 +121,8 @@ strict_pick_test_() ->
     {setup, fun setup_strict/0, fun cleanup_strict/1,
         {inorder, [
             fun entitled_sibling_route_is_picked/0,
-            fun all_denied_refuses/0
+            fun all_denied_refuses/0,
+            fun repeated_refusal_counts_every_time/0
         ]}}.
 
 setup_strict() ->
@@ -171,6 +172,18 @@ all_denied_refuses() ->
         {error, {entitlement_unavailable, 10, <<"l-deny">>}},
         janus_lb:pick_route(6, #{})
     ).
+
+%% The refusal WARNING is throttled per key (one per minute), but the
+%% refusal itself and its counter must be exact on EVERY call: the
+%% second refusal of the same key is already log-suppressed, and still
+%% returns the same error and still counts.
+repeated_refusal_counts_every_time() ->
+    Before = maps:get(entitlement_refused, janus_lb:stats(), 0),
+    [?assertMatch(
+        {error, {entitlement_unavailable, 10, <<"l-deny">>}},
+        janus_lb:pick_route(6, #{})
+    ) || _ <- [1, 2, 3]],
+    ?assertEqual(Before + 3, maps:get(entitlement_refused, janus_lb:stats(), 0)).
 
 %% The settings group rejects non-boolean values instead of coercing them.
 validate_entitlement_test() ->
