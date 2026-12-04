@@ -10,7 +10,7 @@ set -euo pipefail
 
 GW="$(cd "$(dirname "$0")/../.." && pwd)"
 # Same preflight as the sibling verification scripts (exit 77 = skip).
-for c in erl curl python3 sqlite3; do
+for c in erl curl python3; do
   command -v "$c" >/dev/null 2>&1 || { echo "SKIP: $c not found (exit 77)"; exit 77; }
 done
 if ! ls "$GW"/_build/default/lib/*/ebin >/dev/null 2>&1; then
@@ -21,8 +21,9 @@ fi
 # with undef. Let the compiler decide: `rebar3 compile` is a no-op when
 # the default build is current and refreshes it otherwise.
 if [ "${JANUS_E2E_NO_BUILD:-}" != "1" ]; then
-  (cd "$GW" && rebar3 compile >/dev/null 2>&1) || {
-    echo "SKIP: rebar3 compile failed (set JANUS_E2E_NO_BUILD=1 to use the ebins as-is)"; exit 77; }
+  # A broken build is a FAILURE of the thing under test, never a skip.
+  (cd "$GW" && rebar3 compile >/dev/null) || {
+    echo "FAIL: rebar3 compile failed (set JANUS_E2E_NO_BUILD=1 to test the ebins as-is)"; exit 1; }
 fi
 OUT="$(mktemp -d)"
 cleanup() {
@@ -66,7 +67,6 @@ seed() {
     ok = janus_seed:from_file(\"$OUT/seed.json\"),
     init:stop()." > "$OUT/seed.log" 2>&1 || {
     echo "FAIL: seed step exited non-zero"; tail -20 "$OUT/seed.log"; exit 1; }
-  grep -q "SEED" "$OUT/seed.log" 2>/dev/null || true
 }
 migrate
 seed

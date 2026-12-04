@@ -10,6 +10,7 @@
 -include_lib("eunit/include/eunit.hrl").
 
 -define(PT_RELAY, {janus_log_tail, relay_enabled}).
+-define(PT_STARTED_AT, {janus_log_tail, started_at}).
 
 %% Fresh ring per test: the server is linked under a setup fixture so a
 %% failing assertion cannot leak a registered name into the next test.
@@ -27,6 +28,7 @@ setup() ->
 cleanup(Pid) ->
     catch gen_server:stop(Pid),
     catch persistent_term:erase(?PT_RELAY),
+    catch persistent_term:erase(?PT_STARTED_AT),
     ok.
 
 %% Push three events and wait until they are IN the ring. `push/1` is a
@@ -65,9 +67,18 @@ recent_characterization() ->
 %% Step 2 — node_page/1: local read, short node name, boot stamp.
 node_page() ->
     push_events(),
+    %% One page, then assert on ITS contents (not against separately
+    %% taken recent/2 snapshots: the ring mirrors every VM info+ event,
+    %% so a background log line between reads would make them differ).
     Page = janus_log_tail:node_page(2000),
-    ?assertEqual(element(3, janus_log_tail:recent(2000, undefined)), maps:get(total, Page)),
-    ?assertEqual(element(2, janus_log_tail:recent(2000, undefined)), maps:get(events, Page)),
+    Events = maps:get(events, Page),
+    ?assertEqual(length(Events), maps:get(total, Page)),
+    %% This test runs after recent_characterization pushed its own round,
+    %% so the ring holds two rounds: the newest three of ours are in
+    %% order at the front.
+    Ours = [maps:get(what, E) || E <- Events, maps:is_key(what, E), lists:member(maps:get(what, E), [first, second, third])],
+    ?assertEqual([third, second, first], lists:sublist(Ours, 3)),
+    ?assertEqual(length(Ours), 6),
     Node = maps:get(node, Page),
     ?assert(is_binary(Node)),
     ?assertEqual(nomatch, binary:match(Node, <<"@">>)),
@@ -174,9 +185,9 @@ relay_total_budget_test() ->
     T0 = erlang:monotonic_time(millisecond),
     ?assertEqual([], janus_log_tail:relay_pages_over(Nodes, 100, Slow, 500)),
     Elapsed = erlang:monotonic_time(millisecond) - T0,
-    %% Budget 500ms: the first slow worker eats 400ms, the second gets
-    %% the remaining 100ms and times out; workers 3-4 are never called.
-    %% Without the shared deadline this would take 1600ms.
+    %% Budget 500ms over 4 hanging workers: four ~125ms fair shares, so
+    %% every worker is tried and the TOTAL stays inside the budget
+    %% (without the shared deadline: 4 x full per-call timeout).
     ?assert(Elapsed < 900),
     ok.
 

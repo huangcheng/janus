@@ -550,10 +550,11 @@ async def _log_pull_task(
 
     The ~4s monotonic budget is checked BETWEEN phases: 3s GET + 2s
     insert can exceed it, so the deadline lands between fetch and
-    insert; single-flight makes overlap impossible regardless. The
-    insert runs under the same 2s statement timeout + try/except as the
-    alert evaluator — a Postgres stall counts and logs, never stretches
-    the poll cycle.
+    insert, and again before each relayed worker page (each opens its
+    own transaction); single-flight makes overlap impossible regardless.
+    The insert runs under the same 2s statement timeout + try/except as
+    the alert evaluator — a Postgres stall counts and logs, never
+    stretches the poll cycle.
     """
     deadline = time.monotonic() + LOG_PULL_DEADLINE_SEC
     try:

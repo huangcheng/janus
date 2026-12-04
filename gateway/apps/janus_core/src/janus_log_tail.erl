@@ -70,8 +70,11 @@ tail_config() ->
 %%===================================================================
 
 %% This node's ring as one self-describing page. Safe on master AND
-%% worker; `node` is the short name so the dashboard can store it in
-%% gateway_log_events.node (workers have no gateway_nodes row).
+%% worker; `node` is the host part of the node name so the dashboard can
+%% store it in gateway_log_events.node (workers have no gateway_nodes
+%% row). `started_at` is 0 when the ring never started here: the
+%% dashboard treats 0 as an unknown boot stamp and falls back to its
+%% idx-based restart signal. There is deliberately no fallback to "now".
 -spec node_page(non_neg_integer()) -> #{
     node => binary(),
     started_at => non_neg_integer(),
