@@ -18,12 +18,33 @@
 
 -export([start_link/0]).
 -export([recent/2, tail_config/0, push/1]).
+%% Worker relay (fleet log visibility): master fans out to each up
+%% worker's ring and the dashboard ingests the pages as pseudo-nodes.
+-export([node_page/1, relay_enabled/0, relay_pages/1]).
+%% Exported for eunit: the RPC is injected so no distribution is needed.
+-export([relay_fetch/4, relay_pages_over/4, short_node_name/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 
 -define(TAB, janus_log_tail).
 -define(CAP, 2000).
+-define(PT_RELAY, {janus_log_tail, relay_enabled}).
+%% Total fan-out budget. The dashboard puller allows ~3s per GET, so the
+%% WHOLE fan-out must finish well under that even when every worker is
+%% partitioned: the deadline is shared across workers, and each RPC gets
+%% min(per-call cap, remaining budget). Budget exhausted => the remaining
+%% workers are skipped for this cycle (absence, never an error).
+-define(RELAY_TOTAL_BUDGET_MS, 1500).
+-define(RELAY_RPC_TIMEOUT_MS, 1500).
 
--record(state, {next = 1 :: pos_integer()}).
+-record(state, {
+    next = 1 :: pos_integer(),
+    %% Ring boot time, unix seconds. Served as the page's `started_at` so
+    %% the dashboard puller can detect a restart of THIS node: it must
+    %% be fixed for the ring's life, never the current time.
+    started_at = erlang:system_time(second) :: pos_integer()
+}).
+
+-define(PT_STARTED_AT, {janus_log_tail, started_at}).
 
 %%%===================================================================
 %%% API
@@ -48,6 +69,180 @@ recent(N, MinLevel) when is_integer(N), N >= 0 ->
 tail_config() ->
     #{capacity => ?CAP}.
 
+%%===================================================================
+%% Worker relay
+%%===================================================================
+
+%% This node's ring as one self-describing page. Safe on master AND
+%% worker; `node` is the short name so the dashboard can store it in
+%% gateway_log_events.node (workers have no gateway_nodes row).
+-spec node_page(non_neg_integer()) -> #{
+    node => binary(), started_at => integer(), events => [map()], total => non_neg_integer()
+}.
+node_page(Limit) when is_integer(Limit), Limit >= 0 ->
+    {ok, Events, Total} = recent(Limit, undefined),
+    #{
+        node => short_node_name(node()),
+        started_at => boot_time(),
+        events => Events,
+        total => Total
+    }.
+
+%% The dashboard stores this as gateway_log_events.node and the pool
+%% rows key on it, so it must be UNIQUE PER MACHINE. Every fleet member
+%% is named `janus@<host>`, so the distinguishing part is the HOST, not
+%% the `janus` prefix (which would collapse every worker into one
+%% pseudo-node). A name without `@` is already unique.
+%% Boot time of the live ring. The gen_server publishes it at init; a
+%% page built where the ring is not running (not possible in production,
+%% defensive in eunit) falls back to now.
+-spec boot_time() -> pos_integer().
+boot_time() ->
+    try
+        persistent_term:get(?PT_STARTED_AT)
+    catch
+        error:badarg ->
+            erlang:system_time(second)
+    end.
+
+-spec short_node_name(node() | binary()) -> binary().
+short_node_name(N) when is_atom(N) ->
+    short_node_name(atom_to_binary(N, utf8));
+short_node_name(Full) when is_binary(Full) ->
+    case binary:split(Full, <<"@">>) of
+        [_, Host] -> Host;
+        [Only] -> Only
+    end.
+
+%% Boot-time env knob, read once into persistent_term (restart to
+%% change — same contract as the scheduler knobs). Default OFF: knob-off
+%% /stats/logs is byte-identical and no RPC is ever issued.
+-spec relay_enabled() -> boolean().
+relay_enabled() ->
+    try
+        persistent_term:get(?PT_RELAY)
+    catch
+        error:badarg ->
+            Val = env_truthy(os:getenv("JANUS_WORKER_LOG_RELAY")),
+            persistent_term:put(?PT_RELAY, Val),
+            Val
+    end.
+
+env_truthy(false) ->
+    false;
+env_truthy("") ->
+    false;
+env_truthy(Val) when is_list(Val) ->
+    lists:member(string:lowercase(Val), ["1", "true", "yes", "on"]);
+env_truthy(_) ->
+    false.
+
+%% Master-side fan-out over the pool's up workers. Knob off or not the
+%% master => [] without any RPC. A worker that is down, slow or on an
+%% old beam is simply absent from the result: absence is the signal,
+%% never an error entry on the wire.
+-spec relay_pages(non_neg_integer()) -> [map()].
+relay_pages(Limit) ->
+    case relay_enabled() andalso is_master() of
+        true ->
+            Rows = maps:get(workers, safe_sched_stats(), []),
+            relay_pages_over(up_worker_nodes(Rows), Limit, fun rpc_call/4, ?RELAY_TOTAL_BUDGET_MS);
+        false ->
+            []
+    end.
+
+%% Fan-out over `Nodes` sharing ONE deadline of `BudgetMs` total. Each
+%% call is capped at an equal share of the remaining budget across the
+%% workers still to be served, so a hung first worker cannot starve the
+%% healthy ones behind it; once the budget is spent the rest are
+%% skipped without being called. `RpcFun/4` receives that per-call
+%% timeout so an injected fun can honour it (eunit simulates a slow
+%% worker with it).
+-spec relay_pages_over(
+    [node()], non_neg_integer(), fun((node(), non_neg_integer(), module(), non_neg_integer()) -> term()), non_neg_integer()
+) ->
+    [map()].
+relay_pages_over(Nodes, Limit, RpcFun, BudgetMs) ->
+    Deadline = erlang:monotonic_time(millisecond) + BudgetMs,
+    {Pages, _} =
+        lists:foldl(
+            fun(Node, {Acc, Remaining}) ->
+                Now = erlang:monotonic_time(millisecond),
+                case Now >= Deadline of
+                    true ->
+                        {Acc, 0};
+                    false ->
+                        %% Fair share: what is left, split across the
+                        %% workers still unserved (this one included).
+                        Timeout = max(1, (Deadline - Now) div Remaining),
+                        case relay_fetch(Node, Limit, RpcFun, Timeout) of
+                            {ok, Page} -> {[Page | Acc], Remaining - 1};
+                            skip -> {Acc, Remaining - 1}
+                        end
+                end
+            end,
+            {[], length(Nodes)},
+            Nodes
+        ),
+    lists:reverse(Pages).
+
+-spec is_master() -> boolean().
+is_master() ->
+    try
+        janus_role:get() =:= master
+    catch
+        _:_ -> false
+    end.
+
+-spec safe_sched_stats() -> map().
+safe_sched_stats() ->
+    try
+        janus_worker_pool:sched_stats()
+    catch
+        _:_ -> #{}
+    end.
+
+-spec up_worker_nodes([map()]) -> [node()].
+up_worker_nodes(Rows) ->
+    [
+        Node
+    || R <- Rows,
+        is_map(R),
+        maps:get(status, R, undefined) =:= up,
+        Node <- [to_node(maps:get(node, R, undefined))],
+        Node =/= undefined
+    ].
+
+-spec to_node(term()) -> node() | undefined.
+to_node(N) when is_atom(N) -> N;
+to_node(B) when is_binary(B) ->
+    try
+        binary_to_atom(B, utf8)
+    catch
+        _:_ -> undefined
+    end;
+to_node(_) ->
+    undefined.
+
+-spec rpc_call(node(), non_neg_integer(), module(), non_neg_integer()) -> term().
+rpc_call(Node, Limit, Mod, TimeoutMs) ->
+    rpc:call(Node, Mod, node_page, [Limit], min(TimeoutMs, ?RELAY_RPC_TIMEOUT_MS)).
+
+%% One worker fetch with the RPC injected (eunit needs no distribution).
+%% badrpc / exit / a page without `events` => skip.
+-spec relay_fetch(node(), non_neg_integer(), fun((node(), non_neg_integer(), module(), non_neg_integer()) -> term()), non_neg_integer()) ->
+    {ok, map()} | skip.
+relay_fetch(Node, Limit, RpcFun, TimeoutMs) ->
+    try RpcFun(Node, Limit, ?MODULE, TimeoutMs) of
+        #{events := Events} = Page when is_list(Events), is_map(Page) ->
+            {ok, Page};
+        _ ->
+            skip
+    catch
+        _:_ ->
+            skip
+    end.
+
 %% Called from logger handler processes; serialized through the server so
 %% the ordered_set index stays monotonic.
 -spec push(map()) -> ok.
@@ -66,8 +261,15 @@ init([]) ->
         level => info,
         config => #{}
     }),
-    {ok, #state{}}.
+    %% Publish the ring's boot time for the page builder (a relayed page
+    %% is assembled in this process's context via RPC, outside the
+    %% gen_server call path).
+    StartedAt = erlang:system_time(second),
+    _ = persistent_term:put(?PT_STARTED_AT, StartedAt),
+    {ok, #state{started_at = StartedAt}}.
 
+handle_call(started_at, _From, #state{started_at = S} = State) ->
+    {reply, S, State};
 handle_call(_Req, _From, State) ->
     {reply, {error, unknown}, State}.
 
