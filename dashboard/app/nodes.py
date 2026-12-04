@@ -34,6 +34,7 @@ import asyncio
 import json
 import logging
 import time
+import zlib
 from collections import deque
 from datetime import UTC, datetime
 from typing import Any
@@ -586,87 +587,137 @@ async def _log_pull_task(
         events = data.get("events") if isinstance(data, dict) else None
         if not isinstance(events, list):
             events = []
-        parsed: list[tuple] = []
-        dropped = 0
-        for ev in events:
-            if not isinstance(ev, dict):
-                dropped += 1
-                continue
-            idx = ev.get("idx")
-            ts = _parse_log_ts(ev.get("ts"))
-            if not isinstance(idx, int) or isinstance(idx, bool) or ts is None:
-                dropped += 1
-                continue
-            fields = ev.get("fields")
-            try:
-                fields_json = json.dumps(fields) if isinstance(fields, (dict, list)) else "{}"
-            except (TypeError, ValueError):
-                # One unserializable fields payload must not poison the
-                # whole batch: a raised dump leaves the mark unadvanced,
-                # so the same batch would fail identically every cycle —
-                # permanent log-visibility loss for the node.
-                dropped += 1
-                continue
-            parsed.append((name, idx, ts, str(ev.get("level") or "info"), fields_json))
-        if dropped:
-            _log_pull_stats["events_dropped"] += dropped
-            logger.warning(
-                "log pull for %s dropped %d events with missing/unparseable "
-                "ts/idx or unserializable fields",
-                name,
-                dropped,
-            )
-        if not parsed:
-            return
-        observed_max = max(p[1] for p in parsed)
-        mark = _log_high_water.get(nid, -1)
-        # started_at arrives as unix seconds; the fallback snapshot on
-        # old beams encodes `undefined` (a string) — only a real number
-        # participates in the restart check.
-        started_known = isinstance(started_at, (int, float)) and not isinstance(started_at, bool)
-        prev_started = _log_started_at.get(nid)
-        if observed_max < mark or (
-            started_known and prev_started is not None and started_at != prev_started
-        ):
-            _log_pull_stats["restarts_detected"] += 1
-            logger.info(
-                "log pull: node %s restarted (observed_max=%s mark=%s "
-                "started_at=%s prev=%s) — high-water mark reset",
-                name,
-                observed_max,
-                mark,
-                started_at,
-                prev_started,
-            )
-            mark = -1
-        if started_known:
-            _log_started_at[nid] = started_at
-        survivors = [p for p in parsed if p[1] > mark]
-        if survivors:
-            try:
-                async with database.transaction() as tx:
-                    await tx.execute(
-                        f"SET LOCAL statement_timeout = '{alerts.STATEMENT_TIMEOUT_MS}'"
-                    )
-                    await tx.executemany(
-                        "INSERT INTO gateway_log_events (node, idx, ts, level, fields) "
-                        "VALUES ($1, $2, $3, $4, $5::jsonb) ON CONFLICT DO NOTHING",
-                        survivors,
-                    )
-            except Exception:
-                _log_pull_stats["insert_failures"] += 1
-                logger.exception(
-                    "log pull insert failed for %s (%d events); mark NOT advanced",
-                    name,
-                    len(survivors),
-                )
-                return
-            _log_pull_stats["events_inserted"] += len(survivors)
-        _log_high_water[nid] = observed_max
+        await _ingest_log_page(nid, name, events, started_at)
+        # Relayed worker rings (fleet log visibility): each page is a
+        # self-describing slice of a WORKER's ring, ingested under a
+        # pseudo-node id so the existing high-water/restart machinery
+        # applies per worker. Single-flight stays per REAL node — the
+        # master pull carries every worker. An old master sends no
+        # `workers` key at all, which is a plain no-op.
+        if isinstance(data, dict):
+            for page in data.get("workers") or []:
+                try:
+                    await _ingest_worker_page(page)
+                except Exception:
+                    # A worker page must never poison the master batch,
+                    # whose mark is already committed above.
+                    logger.exception("log pull: worker page ingest failed")
     except Exception:
         logger.exception("log pull task failed for %s", name)
     finally:
         _log_pull_in_flight.discard(nid)
+
+
+def worker_pseudo_nid(name: str) -> int:
+    """Deterministic NEGATIVE id for a relayed worker. Never collides with
+    gateway_nodes ids (BIGSERIAL, positive) and is stable across dashboard
+    restarts (crc32 of the host name), so a worker's high-water mark
+    survives like a real node's does."""
+    return -(zlib.crc32(name.encode("utf-8")) & 0x7FFFFFFF) - 1
+
+
+async def _ingest_worker_page(page: Any) -> None:
+    """Ingest one relayed worker page (janus_log_tail:node_page/1)."""
+    if not isinstance(page, dict):
+        _log_pull_stats["events_dropped"] += 1
+        logger.warning("log pull: dropped a malformed worker page (not an object)")
+        return
+    raw_name = page.get("node")
+    events = page.get("events")
+    if not isinstance(raw_name, str) or not raw_name or not isinstance(events, list):
+        _log_pull_stats["events_dropped"] += 1
+        logger.warning(
+            "log pull: dropped a malformed worker page (node=%r events=%s)",
+            raw_name,
+            type(events).__name__,
+        )
+        return
+    # The gateway keys on the HOST part of janus@<host>; an older beam
+    # relaying a full name must land in that same bucket.
+    name = raw_name.rsplit("@", 1)[-1]
+    await _ingest_log_page(worker_pseudo_nid(name), name, events, page.get("started_at"))
+
+
+async def _ingest_log_page(nid: int, name: str, events: list, started_at: Any) -> None:
+    """Parse → restart check → insert → mark advance for ONE node's page.
+    The locked order is documented on `_log_pull_task`. Raises only on
+    an unexpected fault (the caller logs it); insert failures are counted
+    and logged here and leave the mark untouched."""
+    parsed: list[tuple] = []
+    dropped = 0
+    for ev in events:
+        if not isinstance(ev, dict):
+            dropped += 1
+            continue
+        idx = ev.get("idx")
+        ts = _parse_log_ts(ev.get("ts"))
+        if not isinstance(idx, int) or isinstance(idx, bool) or ts is None:
+            dropped += 1
+            continue
+        fields = ev.get("fields")
+        try:
+            fields_json = json.dumps(fields) if isinstance(fields, (dict, list)) else "{}"
+        except (TypeError, ValueError):
+            # One unserializable fields payload must not poison the
+            # whole batch: a raised dump leaves the mark unadvanced,
+            # so the same batch would fail identically every cycle —
+            # permanent log-visibility loss for the node.
+            dropped += 1
+            continue
+        parsed.append((name, idx, ts, str(ev.get("level") or "info"), fields_json))
+    if dropped:
+        _log_pull_stats["events_dropped"] += dropped
+        logger.warning(
+            "log pull for %s dropped %d events with missing/unparseable "
+            "ts/idx or unserializable fields",
+            name,
+            dropped,
+        )
+    if not parsed:
+        return
+    observed_max = max(p[1] for p in parsed)
+    mark = _log_high_water.get(nid, -1)
+    # started_at arrives as unix seconds; the fallback snapshot on
+    # old beams encodes `undefined` (a string) — only a real number
+    # participates in the restart check.
+    started_known = isinstance(started_at, (int, float)) and not isinstance(started_at, bool)
+    prev_started = _log_started_at.get(nid)
+    if observed_max < mark or (
+        started_known and prev_started is not None and started_at != prev_started
+    ):
+        _log_pull_stats["restarts_detected"] += 1
+        logger.info(
+            "log pull: node %s restarted (observed_max=%s mark=%s "
+            "started_at=%s prev=%s) — high-water mark reset",
+            name,
+            observed_max,
+            mark,
+            started_at,
+            prev_started,
+        )
+        mark = -1
+    if started_known:
+        _log_started_at[nid] = started_at
+    survivors = [p for p in parsed if p[1] > mark]
+    if survivors:
+        try:
+            async with database.transaction() as tx:
+                await tx.execute(f"SET LOCAL statement_timeout = '{alerts.STATEMENT_TIMEOUT_MS}'")
+                await tx.executemany(
+                    "INSERT INTO gateway_log_events (node, idx, ts, level, fields) "
+                    "VALUES ($1, $2, $3, $4, $5::jsonb) ON CONFLICT DO NOTHING",
+                    survivors,
+                )
+        except Exception:
+            _log_pull_stats["insert_failures"] += 1
+            logger.exception(
+                "log pull insert failed for %s (%d events); mark NOT advanced",
+                name,
+                len(survivors),
+            )
+            return
+        _log_pull_stats["events_inserted"] += len(survivors)
+    _log_high_water[nid] = observed_max
 
 
 def spawn_log_pull(row: Any, health: dict[str, Any], policy_on: bool) -> None:
