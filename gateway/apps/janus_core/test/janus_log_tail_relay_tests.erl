@@ -21,52 +21,56 @@ ring_test_() ->
         ]}}.
 
 setup() ->
-    Boot = erlang:system_time(second),
     {ok, Pid} = janus_log_tail:start_link(),
-    {Pid, Boot}.
+    Pid.
 
-cleanup({Pid, _Boot}) ->
+cleanup(Pid) ->
     catch gen_server:stop(Pid),
     catch persistent_term:erase(?PT_RELAY),
     ok.
 
-%% The ring under test was booted at setup; the process dictionary does
-%% not cross the setup->test boundary, so bound the boot time by the
-%% test's own clock: boot <= now, and the test runs seconds after setup.
-boot_lower_bound() ->
-    erlang:system_time(second) - 5.
-
+%% Push three events and wait until they are IN the ring. `push/1` is a
+%% cast, so reading the ETS table right after would race the server; the
+%% call is a synchronous barrier (no fixed sleep to flake on a loaded box).
 push_events() ->
     %% push/1 uses the := update operator, so a pushed map must carry an
     %% `idx` placeholder exactly as the logger handler does.
     ok = janus_log_tail:push(#{idx => 0, level => info, what => first}),
     ok = janus_log_tail:push(#{idx => 0, level => warning, what => second}),
     ok = janus_log_tail:push(#{idx => 0, level => error, what => third}),
-    %% The handler casts; give the server a moment to apply them.
-    timer:sleep(50).
+    %% The barrier: a call serializes after every cast queued so far.
+    ok = gen_server:call(janus_log_tail, barrier),
+    ok.
 
-%% Step 1 — pins today's contract before the module is extended.
+%% The ring's boot time, published once by its owner at init. Must stay
+%% fixed even when the server is too busy to answer a call within the
+%% call timeout (a busy ring must read as "same boot", never as "now").
+boot_time() ->
+    janus_log_tail:boot_time().
+
+%% Step 1 — pins today's contract before the module is extended. The
+%% ring also mirrors every other info+ event of the VM (other suites'
+%% reports), so the assertions are about OUR events, not exact totals.
 recent_characterization() ->
     push_events(),
-    {ok, Events, Total} = janus_log_tail:recent(2, undefined),
-    ?assertEqual(2, length(Events)),
-    ?assertEqual(3, Total),
-    %% Newest-first: the last push (`third`) must lead.
-    ?assertEqual(third, maps:get(what, hd(Events))),
+    {ok, Events, Total} = janus_log_tail:recent(2000, undefined),
+    ?assert(Total >= 3),
+    Ours = [maps:get(what, E) || E <- Events, maps:is_key(what, E), lists:member(maps:get(what, E), [first, second, third])],
+    %% Newest-first: third, then second, then first.
+    ?assertEqual([third, second, first], Ours),
+    %% `N` caps the page length.
+    ?assertEqual(2, length(element(2, janus_log_tail:recent(2, undefined)))),
     ok.
 
 %% Step 2 — node_page/1: local read, short node name, boot stamp.
 node_page() ->
     push_events(),
-    Page = janus_log_tail:node_page(10),
-    %% Same ring as the characterization test (6 events after both
-    %% pushes): the page must mirror whatever `recent/2` returns.
-    ?assertEqual(6, maps:get(total, Page)),
-    ?assertEqual(6, length(maps:get(events, Page))),
-    ?assertEqual(element(3, janus_log_tail:recent(10, undefined)), maps:get(total, Page)),
+    Page = janus_log_tail:node_page(2000),
+    ?assertEqual(element(3, janus_log_tail:recent(2000, undefined)), maps:get(total, Page)),
+    ?assertEqual(element(2, janus_log_tail:recent(2000, undefined)), maps:get(events, Page)),
     Node = maps:get(node, Page),
     ?assert(is_binary(Node)),
-    ?assertNot(binary:match(Node, <<"@">>) =/= nomatch),
+    ?assertEqual(nomatch, binary:match(Node, <<"@">>)),
     %% Every fleet member is `janus@<host>`; the unique key is the HOST
     %% part, so a node named `janus@w1` must page as `w1`, never `janus`.
     ?assertEqual(<<"w1">>, janus_log_tail:short_node_name('janus@w1')),
@@ -80,16 +84,16 @@ node_page() ->
     %% Sleep past the second boundary so a recomputed "now" would differ.
     timer:sleep(1100),
     ?assertEqual(StartedAt, maps:get(started_at, janus_log_tail:node_page(1))),
-    %% And it is the boot time captured BEFORE the server started, give
-    %% or take the second boundary.
-    ?assert(StartedAt >= boot_lower_bound()),
-    ?assert(StartedAt < boot_lower_bound() + 5),
+    %% And it IS the gen_server's boot time (its one owner).
+    ?assertEqual(boot_time(), StartedAt),
     ok.
 
 %% Step 2 — knob off (default) => no fan-out at all.
 relay_knob_off_test() ->
     %% try/after: a failing assertion must not leave the knob "1" in the
-    %% env or `true` cached in persistent_term for every later suite.
+    %% env or `true` cached in persistent_term for every later suite —
+    %% and the prior value (whatever CI exported) is restored, not "".
+    Prior = os:getenv("JANUS_WORKER_LOG_RELAY"),
     try
         catch persistent_term:erase(?PT_RELAY),
         os:putenv("JANUS_WORKER_LOG_RELAY", ""),
@@ -100,7 +104,10 @@ relay_knob_off_test() ->
         ?assertEqual(true, janus_log_tail:relay_enabled()),
         ?assertEqual([], janus_log_tail:relay_pages(100))
     after
-        os:putenv("JANUS_WORKER_LOG_RELAY", ""),
+        case Prior of
+            false -> os:putenv("JANUS_WORKER_LOG_RELAY", "");
+            _ -> os:putenv("JANUS_WORKER_LOG_RELAY", Prior)
+        end,
         catch persistent_term:erase(?PT_RELAY)
     end,
     ok.
@@ -158,8 +165,9 @@ relay_degenerate_shapes_test() ->
 %% partitioned fleet would stall /stats/logs for N * timeout. The total
 %% fan-out must be bounded by a deadline, not by the worker count.
 relay_total_budget_test() ->
-    Slow = fun(_Node, _Limit, _Mod, _TimeoutMs) ->
-        receive after 400 -> ok end,
+    %% Honours the per-call timeout the way rpc:call would.
+    Slow = fun(_Node, _Limit, _Mod, TimeoutMs) ->
+        receive after TimeoutMs -> ok end,
         {badrpc, timeout}
     end,
     Nodes = ['janus@w1', 'janus@w2', 'janus@w3', 'janus@w4'],

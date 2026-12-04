@@ -209,6 +209,55 @@ async def test_malformed_worker_page_does_not_poison_master() -> None:
 
 
 @pytest.mark.asyncio
+async def test_non_list_workers_value_is_ignored() -> None:
+    # A node answering with a non-list `workers` must not raise.
+    body = _wire(workers=None, master=[_ev(4)])
+    body["workers"] = "garbage"
+    await _pull(1, "master", body)
+    assert [r[0] for b in _FakeTx.inserted for r in b] == ["master"]
+
+
+@pytest.mark.asyncio
+async def test_empty_host_after_fold_is_dropped() -> None:
+    # "janus@" and "@" fold to "" — they must be dropped, never stored
+    # under node='' (which would collapse every such page into one bucket).
+    before = nodes._log_pull_stats["events_dropped"]
+    await _pull(
+        1,
+        "master",
+        _wire(
+            workers=[{"node": "janus@", "events": [_ev(1)]}, {"node": "@", "events": [_ev(1)]}],
+            master=[_ev(4)],
+        ),
+    )
+    assert nodes._log_pull_stats["events_dropped"] == before + 2
+    assert [r[0] for b in _FakeTx.inserted for r in b] == ["master"]
+
+
+@pytest.mark.asyncio
+async def test_worker_pages_skipped_when_budget_spent() -> None:
+    # Each worker page opens its own (up to 2s) transaction; after a slow
+    # master fetch the remaining budget must be checked, or K workers x 2s
+    # can stretch one pull far past its deadline.
+    body = _wire(
+        workers=[{"node": "w1", "started_at": 50, "events": [_ev(1)], "total": 1}], master=[_ev(4)]
+    )
+    orig = nodes.time.monotonic
+    # t0=0 (deadline 4s), master check t1=3 (inside budget), worker-loop
+    # check t2=99 (spent).
+    ticks = iter([0.0, 3.0, 99.0, 99.0])
+    nodes.time.monotonic = lambda: next(ticks, 99.0)  # type: ignore[assignment]
+    try:
+        await _pull(1, "master", body)
+    finally:
+        nodes.time.monotonic = orig  # type: ignore[assignment]
+    # Master page landed (fetched before the deadline check passed)...
+    assert nodes._log_high_water[1] == 4
+    # ...but the worker page was skipped: budget spent after the fetch.
+    assert nodes.worker_pseudo_nid("w1") not in nodes._log_high_water
+
+
+@pytest.mark.asyncio
 async def test_full_node_name_folds_to_host() -> None:
     await _pull(
         1,

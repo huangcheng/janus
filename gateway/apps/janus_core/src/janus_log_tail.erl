@@ -22,12 +22,15 @@
 %% worker's ring and the dashboard ingests the pages as pseudo-nodes.
 -export([node_page/1, relay_enabled/0, relay_pages/1]).
 %% Exported for eunit: the RPC is injected so no distribution is needed.
--export([relay_fetch/4, relay_pages_over/4, short_node_name/1]).
+-export([relay_fetch/4, relay_pages_over/4, short_node_name/1, boot_time/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 
 -define(TAB, janus_log_tail).
 -define(CAP, 2000).
 -define(PT_RELAY, {janus_log_tail, relay_enabled}).
+%% Ring boot time, written ONCE by the gen_server at init (its single
+%% owner) and read lock-free wherever a page is assembled.
+-define(PT_STARTED_AT, {janus_log_tail, started_at}).
 %% Total fan-out budget. The dashboard puller allows ~3s per GET, so the
 %% WHOLE fan-out must finish well under that even when every worker is
 %% partitioned: the deadline is shared across workers, and each RPC gets
@@ -36,15 +39,8 @@
 -define(RELAY_TOTAL_BUDGET_MS, 1500).
 -define(RELAY_RPC_TIMEOUT_MS, 1500).
 
--record(state, {
-    next = 1 :: pos_integer(),
-    %% Ring boot time, unix seconds. Served as the page's `started_at` so
-    %% the dashboard puller can detect a restart of THIS node: it must
-    %% be fixed for the ring's life, never the current time.
-    started_at = erlang:system_time(second) :: pos_integer()
-}).
+-record(state, {next = 1 :: pos_integer()}).
 
--define(PT_STARTED_AT, {janus_log_tail, started_at}).
 
 %%%===================================================================
 %%% API
@@ -77,7 +73,10 @@ tail_config() ->
 %% worker; `node` is the short name so the dashboard can store it in
 %% gateway_log_events.node (workers have no gateway_nodes row).
 -spec node_page(non_neg_integer()) -> #{
-    node => binary(), started_at => integer(), events => [map()], total => non_neg_integer()
+    node => binary(),
+    started_at => non_neg_integer(),
+    events => [map()],
+    total => non_neg_integer()
 }.
 node_page(Limit) when is_integer(Limit), Limit >= 0 ->
     {ok, Events, Total} = recent(Limit, undefined),
@@ -88,16 +87,20 @@ node_page(Limit) when is_integer(Limit), Limit >= 0 ->
         total => Total
     }.
 
-%% Boot time of the live ring. The gen_server publishes it at init; a
-%% page built where the ring is not running (not possible in production,
-%% defensive in eunit) falls back to now.
--spec boot_time() -> pos_integer().
+%% Boot time of the live ring, from its one owner. Defensive: a page
+%% built where the ring is not running (not possible in production)
+%% falls back to now rather than crashing the /stats/logs handler.
+%% Boot time of the ring, read lock-free. The owner wrote it at init;
+%% a miss means the ring never started here, which must not be papered
+%% over with a drifting "now" (the puller would reset its mark every
+%% cycle) — the page then carries 0 and the dashboard treats the boot
+%% stamp as unknown.
+-spec boot_time() -> non_neg_integer().
 boot_time() ->
     try
         persistent_term:get(?PT_STARTED_AT)
     catch
-        error:badarg ->
-            erlang:system_time(second)
+        error:badarg -> 0
     end.
 
 %% The dashboard stores this as gateway_log_events.node and the pool
@@ -234,7 +237,7 @@ rpc_call(Node, Limit, Mod, TimeoutMs) ->
     {ok, map()} | skip.
 relay_fetch(Node, Limit, RpcFun, TimeoutMs) ->
     try RpcFun(Node, Limit, ?MODULE, TimeoutMs) of
-        #{events := Events} = Page when is_list(Events), is_map(Page) ->
+        #{events := Events} = Page when is_list(Events) ->
             {ok, Page};
         _ ->
             skip
@@ -261,15 +264,18 @@ init([]) ->
         level => info,
         config => #{}
     }),
-    %% Publish the ring's boot time for the page builder (a relayed page
-    %% is assembled in this process's context via RPC, outside the
-    %% gen_server call path).
-    StartedAt = erlang:system_time(second),
-    _ = persistent_term:put(?PT_STARTED_AT, StartedAt),
-    {ok, #state{started_at = StartedAt}}.
+    %% Publish the ring's boot time once (this gen_server is its only
+    %% writer). Served as the page's `started_at` so the dashboard puller
+    %% can detect a restart of THIS node: it must be fixed for the ring's
+    %% life, never the current time — so there is deliberately NO
+    %% "fallback to now" on a read miss.
+    _ = persistent_term:put(?PT_STARTED_AT, erlang:system_time(second)),
+    {ok, #state{}}.
 
-handle_call(started_at, _From, #state{started_at = S} = State) ->
-    {reply, S, State};
+%% Synchronous barrier for tests: a call is served only after every
+%% cast queued before it (push/1 is a cast).
+handle_call(barrier, _From, State) ->
+    {reply, ok, State};
 handle_call(_Req, _From, State) ->
     {reply, {error, unknown}, State}.
 

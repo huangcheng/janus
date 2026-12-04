@@ -594,14 +594,27 @@ async def _log_pull_task(
         # applies per worker. Single-flight stays per REAL node — the
         # master pull carries every worker. An old master sends no
         # `workers` key at all, which is a plain no-op.
-        if isinstance(data, dict):
-            for page in data.get("workers") or []:
-                try:
-                    await _ingest_worker_page(page)
-                except Exception:
-                    # A worker page must never poison the master batch,
-                    # whose mark is already committed above.
-                    logger.exception("log pull: worker page ingest failed")
+        # Only a list is a valid `workers` value (an odd beam may send
+        # anything); anything else is simply "no workers this cycle".
+        pages = data.get("workers") if isinstance(data, dict) else None
+        for page in pages if isinstance(pages, list) else []:
+            # Each worker page opens its own transaction (up to the 2s
+            # statement timeout): re-check the budget so K workers x 2s
+            # cannot stretch one pull far past its deadline. Skipped
+            # pages are simply re-pulled next cycle (their mark is kept).
+            if time.monotonic() > deadline:
+                _log_pull_stats["deadline_exceeded"] += 1
+                logger.info(
+                    "log pull for %s: budget spent before relayed worker pages; deferring to next cycle",
+                    name,
+                )
+                break
+            try:
+                await _ingest_worker_page(page)
+            except Exception:
+                # A worker page must never poison the master batch,
+                # whose mark is already committed above.
+                logger.exception("log pull: worker page ingest failed (master=%s)", name)
     except Exception:
         logger.exception("log pull task failed for %s", name)
     finally:
@@ -633,8 +646,14 @@ async def _ingest_worker_page(page: Any) -> None:
         )
         return
     # The gateway keys on the HOST part of janus@<host>; an older beam
-    # relaying a full name must land in that same bucket.
+    # relaying a full name must land in that same bucket. A name that
+    # folds to "" ("janus@", "@") is malformed: every such page would
+    # collapse into one bucket, so drop it.
     name = raw_name.rsplit("@", 1)[-1]
+    if not name:
+        _log_pull_stats["events_dropped"] += 1
+        logger.warning("log pull: dropped a worker page with an empty host (node=%r)", raw_name)
+        return
     await _ingest_log_page(worker_pseudo_nid(name), name, events, page.get("started_at"))
 
 

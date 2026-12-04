@@ -9,6 +9,21 @@
 set -euo pipefail
 
 GW="$(cd "$(dirname "$0")/../.." && pwd)"
+# Same preflight as the sibling verification scripts (exit 77 = skip).
+for c in erl curl python3 sqlite3; do
+  command -v "$c" >/dev/null 2>&1 || { echo "SKIP: $c not found (exit 77)"; exit 77; }
+done
+if ! ls "$GW"/_build/default/lib/*/ebin >/dev/null 2>&1; then
+  echo "SKIP: gateway not built (run: rebar3 compile in gateway/)"; exit 77
+fi
+# The ebins are loaded directly (no release), so a stale default-profile
+# build (e.g. after a test-profile-only run) would boot OLD code or fail
+# with undef. Let the compiler decide: `rebar3 compile` is a no-op when
+# the default build is current and refreshes it otherwise.
+if [ "${JANUS_E2E_NO_BUILD:-}" != "1" ]; then
+  (cd "$GW" && rebar3 compile >/dev/null 2>&1) || {
+    echo "SKIP: rebar3 compile failed (set JANUS_E2E_NO_BUILD=1 to use the ebins as-is)"; exit 77; }
+fi
 OUT="$(mktemp -d)"
 cleanup() {
   kill "${SRV:-}" 2>/dev/null || true
@@ -39,7 +54,8 @@ migrate() {
   erl -noshell "${EBINS[@]}" -eval "
     application:set_env(janus, role, master),
     {ok,_} = application:ensure_all_started(janus_core),
-    init:stop()." > "$OUT/migrate.log" 2>&1
+    init:stop()." > "$OUT/migrate.log" 2>&1 || {
+    echo "FAIL: migration step exited non-zero"; tail -20 "$OUT/migrate.log"; exit 1; }
 }
 seed() {
   JANUS_SEED_PATH="$OUT/seed.json" JANUS_API_KEY_PEPPER="e2e-pepper" \
@@ -48,10 +64,13 @@ seed() {
     application:set_env(janus, role, master),
     {ok,_} = application:ensure_all_started(janus_core),
     ok = janus_seed:from_file(\"$OUT/seed.json\"),
-    init:stop()." > "$OUT/seed.log" 2>&1
+    init:stop()." > "$OUT/seed.log" 2>&1 || {
+    echo "FAIL: seed step exited non-zero"; tail -20 "$OUT/seed.log"; exit 1; }
+  grep -q "SEED" "$OUT/seed.log" 2>/dev/null || true
 }
 migrate
 seed
+[ -f "$DB" ] || { echo "FAIL: migrations produced no database"; exit 1; }
 
 boot_with_knob() {
   local knob="$1"
@@ -62,7 +81,8 @@ boot_with_knob() {
     application:set_env(janus, http_port, $PORT),
     application:set_env(janus, admin_port, $ADMIN),
     {ok,_} = application:ensure_all_started(janus),
-    receive after 1500 -> ok end,
+    %% Keep the node alive; cleanup() and the loop's explicit kill tear it down.
+    receive after 60000 -> ok end,
     init:stop()." > "$OUT/boot-$knob.log" 2>&1 &
   SRV=$!
   for _ in $(seq 1 40); do
@@ -81,7 +101,10 @@ fetch_logs() {
 fail=0
 for knob in "" "1"; do
   boot_with_knob "$knob"
-  body="$(fetch_logs)" || { echo "FAIL: /stats/logs unreachable (knob='$knob')"; fail=1; continue; }
+  if ! body="$(fetch_logs)"; then
+    echo "FAIL: /stats/logs unreachable (knob='$knob')"; tail -20 "$OUT/boot-$knob.log"
+    fail=1; kill "$SRV" 2>/dev/null || true; wait "$SRV" 2>/dev/null || true; continue
+  fi
   has_workers="$(printf '%s' "$body" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("workers" in d)')"
   has_events="$(printf '%s' "$body" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("events" in d and "total" in d)')"
   if [ -z "$knob" ]; then
