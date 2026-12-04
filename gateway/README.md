@@ -137,6 +137,7 @@ compression section.
 | `JANUS_ROLE` | unset = master | `master` (accept + catalog + LB) or `worker` (upstream I/O only) |
 | `JANUS_MASTER_NODE` | — **required on workers** | Master's long name, e.g. `janus@gw.example.com` |
 | `JANUS_FLEET_ENABLED` | off | Truthy = enable the signal-fleet bus; workers do not enter `janus_worker_pool` without it |
+| `JANUS_WORKER_LOG_RELAY` | off | **Master only.** Truthy = `/stats/logs` also carries each up worker's log ring as an additive `workers` section (one bounded RPC fan-out per pull, shared deadline). Default off: no RPC, byte-identical `/stats/logs`. Restart to change |
 | `JANUS_FLEET_PEERS` | unset | Comma-separated full long names — the static-EPMD peer allowlist (`janus_fleet_epmd`; whitespace-trimmed) |
 | `JANUS_FLEET_DIST_PORT` | `25672` | This node's own dist **listen** port (e.g. tunnelled workers listen on `25671` and keep `25672` for the tunnel) |
 | `JANUS_FLEET_PEER_PORTS` | unset | Per-peer **dial** port overrides, comma-separated `name=port`; `name` = full long name or alive prefix — e.g. `janus@gw.example.com=25672,janus=25672` dials the master via the local SSH tunnel's port |

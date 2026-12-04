@@ -136,3 +136,26 @@ Then one real chat completion through each face you use (chat /
 responses / messages), one modality endpoint per enabled knob, and
 check the dashboard Failures page — errors there carry the upstream's
 own message (`error_detail`), which is usually the whole diagnosis.
+
+### Worker log rings (only with `JANUS_WORKER_LOG_RELAY` on the master)
+
+Workers run no reachable admin port, so by default the dashboard's
+Logs page scrapes only the master's ring. With the knob on, the master
+relays each up worker's ring and the puller stores it under the
+worker's host name. Read-only checks after a deploy with the knob on:
+
+```bash
+# 1. The wire: key present and one page per up worker.
+curl -fsS -H "authorization: Bearer <stats-token>" \
+     http://<master>:8090/stats/logs?limit=5 | jq '{has_workers: has("workers"), workers: [.workers[].node]}'
+# 2. The store: worker events landed, keyed by host name.
+psql "$JANUS_DB_URL" -Atc "SELECT node, count(*) FROM gateway_log_events WHERE scraped_at > now() - interval '10 min' GROUP BY 1"
+# 3. No duplicates after a worker restart (idx resets per boot; the
+#    UNIQUE (node, idx, ts) + per-worker high-water mark absorb it).
+psql "$JANUS_DB_URL" -Atc "SELECT node, idx, ts, count(*) FROM gateway_log_events GROUP BY 1,2,3 HAVING count(*) > 1"
+```
+
+Knob off: `has("workers")` is `false` and the body has exactly
+today's `events`/`total` keys. A worker that is down, partitioned or
+on an older beam is simply absent from `workers` for that poll — never
+an error — and its high-water mark is kept until it returns.
