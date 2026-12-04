@@ -31,6 +31,8 @@
 -behaviour(cowboy_handler).
 
 -export([init/2, sched_json/1, health_json/1]).
+%% Exported for eunit: the /stats/logs body assembler is pure.
+-export([logs_json/4]).
 %% Exported for eunit: the assembler is pure, so the numbers and their
 %% ordering can be pinned without a live listener.
 -export([stream_budgets/0]).
@@ -109,7 +111,15 @@ handle(<<"GET">>, [<<"sched">>], Req) ->
 handle(<<"GET">>, [<<"logs">>], Req) ->
     Limit = qs_int(Req, <<"limit">>, 100, 1, 2000),
     {ok, Events, Total} = janus_log_tail:recent(Limit, undefined),
-    reply_json(200, #{events => Events, total => Total}, Req);
+    %% Worker rings ride along ONLY when the relay knob is on (default
+    %% off): knob-off /stats/logs is byte-identical to today.
+    RelayOn = janus_log_tail:relay_enabled(),
+    Pages =
+        case RelayOn of
+            true -> janus_log_tail:relay_pages(Limit);
+            false -> []
+        end,
+    reply_json(200, logs_json(Events, Total, RelayOn, Pages), Req);
 handle(<<"GET">>, [<<"ops-events">>], Req) ->
     %% Cursor-drainable ops ring (failure-observability §4.2). Master
     %% only — workers run no janus_ops_tail (503, never a 500).
@@ -244,6 +254,15 @@ safe_map(Fun) ->
         M when is_map(M) -> M;
         _ -> #{}
     end.
+
+%% Pure /stats/logs body. `workers` is present iff the relay knob is
+%% on; its pages are passed through untouched (the dashboard keys on
+%% `node`/`started_at`/`events`).
+-spec logs_json([map()], non_neg_integer(), boolean(), [map()]) -> map().
+logs_json(Events, Total, false, _Pages) ->
+    #{events => Events, total => Total};
+logs_json(Events, Total, true, Pages) ->
+    #{events => Events, total => Total, workers => Pages}.
 
 safe_bool(Fun) ->
     case catch Fun() of
