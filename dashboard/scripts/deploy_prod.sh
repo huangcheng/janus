@@ -1548,6 +1548,7 @@ if [ "$SMOKE_ONLY" -eq 0 ]; then
         esac
       else
         echo "   bare dash payload: building (scripts/build_bare_dashboard.sh)"
+        export VITE_TURNSTILE_SITEKEY="${VITE_TURNSTILE_SITEKEY:-}"
         bash scripts/build_bare_dashboard.sh \
           || { echo "FAIL: bare dash payload build failed" >&2; exit 1; }
         DASH_PAYLOAD="bare-artifacts/dash/dash-$_dash_short"
@@ -1557,11 +1558,45 @@ if [ "$SMOKE_ONLY" -eq 0 ]; then
     fi
   fi
 
+  # --- Turnstile consistency: ONE chokepoint before ANY dashboard build ---
+      # Path: this script has already `cd`'d to the dashboard dir, so the
+      # repo root is `..` regardless of how $0 was invoked. An unreadable
+      # guard is NOT a note — it refuses: a dashboard of unknown consistency
+      # must not ship (fail closed, fail loud).
+      _ts_lib="../scripts/deploy/turnstile_guard.sh"
+      if [ ! -r "$_ts_lib" ]; then
+        echo "FAIL: cannot read $_ts_lib (Turnstile roll-guard predicates): refusing to build a dashboard of unknown consistency. Run from a full janus checkout, or use scripts/deploy/fleet.sh." >&2
+        exit 1
+      fi
+      # shellcheck source=/dev/null
+      . "$_ts_lib"
+      # The predicate reaches the node through ssh_node (lib.sh); this
+      # script uses plain ssh with the same options. errexit-safe capture:
+      # rc 1 ("no secret") is a NORMAL outcome here, not an error.
+      ssh_node() { local host="$1"; shift; timeout "${SSH_TIMEOUT:-300}" ssh -o ConnectTimeout=10 -o BatchMode=yes "$host" "$@"; }
+      _ts_secret=0
+      node_has_turnstile_secret "$LEADER" || _ts_secret=$?
+      if [ "$_ts_secret" -eq 2 ]; then
+        echo "FAIL: could not determine whether the dashboard on $LEADER has TURNSTILE_SECRET (compose unresolved? ssh failed?) — refusing to build a dashboard of unknown consistency" >&2
+        exit 1
+      fi
+      if [ "$_ts_secret" -eq 0 ] && [ -z "${VITE_TURNSTILE_SITEKEY:-}" ]; then
+        echo "FAIL: the dashboard on $LEADER has TURNSTILE_SECRET set but VITE_TURNSTILE_SITEKEY is empty: the image would ship no widget and every login would 403. Set VITE_TURNSTILE_SITEKEY to the widget's public sitekey, or unset TURNSTILE_SECRET on the leader first." >&2
+        exit 1
+      fi
   if [ -n "$DOCKER_NODES" ] || [ "$DASH_BARE_SHIP" -eq 0 ]; then
     # janus-dashboard:latest ships docker whenever the dashboard does
     # not ride the bare seam (even on an all-bare GATEWAY fleet, the
     # compose dashboard is then the intended runtime, Task-1 d4).
-    docker build --platform "$SHIP_PLATFORM" -t janus-dashboard:latest . >/dev/null
+    # The Dockerfile has NO default Turnstile sitekey any more (a stale
+    # default locked every login out on 2026-12-03). This script ships and
+    # rolls the dashboard ITSELF on the leader, so it applies the SAME
+    # consistency rule as the fleet.sh roll guard, once, at this build
+    # chokepoint (every dashboard build path rolls onto the leader's
+    # compose): a widget-less dashboard must not land where TURNSTILE_SECRET
+    # is set. The secret is read from the compose-resolved config on the
+    # leader (scripts/deploy/lib.sh), tri-state and fail-closed.
+    docker build --platform "$SHIP_PLATFORM" --build-arg "VITE_TURNSTILE_SITEKEY=${VITE_TURNSTILE_SITEKEY:-}" -t janus-dashboard:latest . >/dev/null
   fi
   if [ -n "$DOCKER_NODES" ]; then
     docker build --platform "$SHIP_PLATFORM" --build-arg JANUS_GIT_SHA="$GW_SHA" --build-arg "JANUS_BUILD_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)" -t janus:dashboard "$GW_SRC" >/dev/null
@@ -2126,7 +2161,7 @@ EOF2
         fi
         cd '$BARE_PREFIX/src/janus-dashboard'
         git fetch -q origin && git checkout -q origin/main
-        PIP_INDEX_URL='${JANUS_DEPLOY_PIP_INDEX:-https://pypi.org/simple/}'         NPM_CONFIG_REGISTRY='${JANUS_DEPLOY_NPM_REGISTRY:-https://registry.npmmirror.com}'         env $_builder_env bash scripts/build_bare_dashboard.sh $_py3_args >/tmp/dash-build.log 2>&1 || { tail -5 /tmp/dash-build.log >&2; exit 1; }
+        PIP_INDEX_URL='${JANUS_DEPLOY_PIP_INDEX:-https://pypi.org/simple/}'         NPM_CONFIG_REGISTRY='${JANUS_DEPLOY_NPM_REGISTRY:-https://registry.npmmirror.com}'         VITE_TURNSTILE_SITEKEY='${VITE_TURNSTILE_SITEKEY:-}'         env $_builder_env bash scripts/build_bare_dashboard.sh $_py3_args >/tmp/dash-build.log 2>&1 || { tail -5 /tmp/dash-build.log >&2; exit 1; }
         basename \$(ls -dt bare-artifacts/dash/dash-* | head -1) | sed s/^dash-//" )" || { echo "FAIL: leader-side dashboard git build failed"; exit 1; }
       ssh -o BatchMode=yes "$LEADER" "set -e; ln -sfn dash-$_dash_sha8 '$BARE_PREFIX/dash/current'; mkdir -p '$BARE_PREFIX/dash'; [ -d '$BARE_PREFIX/dash/dash-$_dash_sha8' ] || cp -a '$BARE_PREFIX/src/janus-dashboard/bare-artifacts/dash/dash-$_dash_sha8' '$BARE_PREFIX/dash/'; chown -R $BARE_USER:$BARE_USER '$BARE_PREFIX/dash/dash-$_dash_sha8'"
     fi

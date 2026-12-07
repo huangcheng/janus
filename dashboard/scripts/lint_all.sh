@@ -68,6 +68,17 @@ else
   # Older daemons lack --check; only warn — the deploy builds anyway.
   echo "warn  docker build --check unavailable/failed"
 fi
+# The Turnstile sitekey is a per-deployment PUBLIC key that the build
+# bakes into the SPA. A default in this public Dockerfile is a deployment
+# secret-adjacent value in shared source, and a stale one is a silent
+# login outage: Cloudflare rejects an unknown key client-side (400020)
+# and nothing ever reaches the server to say so (2026-12-03). The key
+# must come from the operator's inventory (--build-arg); empty = no widget.
+if grep -E '^ARG VITE_TURNSTILE_SITEKEY=.+' Dockerfile >/dev/null 2>&1; then
+  fail "Dockerfile defaults VITE_TURNSTILE_SITEKEY (remove the default; pass it via --build-arg)"
+else
+  ok "Dockerfile has no default Turnstile sitekey"
+fi
 
 echo "== TOML / JSON syntax =="
 "$PY" - <<'PY' && ok "pyproject.toml parses" || fail "pyproject.toml"

@@ -192,6 +192,36 @@ dashboard)
         say "   (dry-run) would roll whichever role is not on target"
     else
         image_exists "$IMAGE" || die "image not found (registry or master): $IMAGE"
+        # Turnstile consistency (2026-12-03 lockout): an image with NO
+        # sitekey ships a login page without the widget; on a node whose
+        # running dashboard has TURNSTILE_SECRET, the server gate would then
+        # 403 every login (password AND passkey). Refuse BEFORE anything is
+        # replaced. Both halves are read from where they actually live (the
+        # image bundle on the node that will run it; the node's running
+        # container env) and both are tri-state: UNKNOWN refuses too — a
+        # guard that treats "could not look" as "fine" disables itself on
+        # the first SSH hiccup and is never overridden. The override below
+        # covers only the KNOWN mismatch (secret yes, image no key).
+        node_has_turnstile_secret "$MASTER_HOST"; ts_secret=$?
+        pull_node_image "$MASTER_HOST" "$IMAGE"; ts_pull=$?
+        if [[ "$ts_pull" -eq 0 ]]; then
+            image_has_turnstile_sitekey "$MASTER_HOST" "$IMAGE"; ts_sitekey=$?
+        else
+            ts_sitekey=2
+        fi
+        if [[ "$ts_secret" -eq 2 ]]; then
+            die "refused: could not determine whether the dashboard on $MASTER_HOST has TURNSTILE_SECRET (compose failed to resolve? ssh failed?) — fix the node; UNKNOWN is never overridden"
+        fi
+        if [[ "$ts_sitekey" -eq 2 ]]; then
+            die "refused: could not pull/inspect $IMAGE for a Turnstile sitekey on $MASTER_HOST — fix the pull or the image; UNKNOWN is never overridden"
+        fi
+        if [[ "$ts_secret" -eq 0 && "$ts_sitekey" -eq 1 ]]; then
+            # Literal "1" only: ALLOW_TURNSTILE_MISMATCH=0 must mean OFF.
+            if [[ "${ALLOW_TURNSTILE_MISMATCH:-0}" != "1" ]]; then
+                die "refused: $IMAGE carries NO Turnstile sitekey but the dashboard on $MASTER_HOST has TURNSTILE_SECRET set — every login would 403. Rebuild with --build-arg VITE_TURNSTILE_SITEKEY=<public sitekey>, or unset TURNSTILE_SECRET on the node first (ALLOW_TURNSTILE_MISMATCH=1 overrides)."
+            fi
+            say "   WARN: rolling a sitekey-less dashboard onto a node with TURNSTILE_SECRET (ALLOW_TURNSTILE_MISMATCH=1)"
+        fi
         mkdir -p "$STATE_DIR"; echo "${web_prev:-none}" >"$STATE_DIR/previous-dashboard-tag"; echo "$TAG" >"$STATE_DIR/current-dashboard-tag"
         # Each role rolls on its own: a half-finished roll (web done, worker
         # not) must be resumable by re-running this command, and the worker

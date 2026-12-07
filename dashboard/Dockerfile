@@ -24,9 +24,14 @@ RUN npm ci --no-audit --no-fund ${NPM_REGISTRY:+--registry=${NPM_REGISTRY}} || n
 COPY spa/ .
 # Build-time UI feature flags, e.g. --build-arg VITE_FLAG_MODEL_PRICES=1
 ARG VITE_FLAG_MODEL_PRICES
-# Public Turnstile sitekey (safe to bake into the SPA). Override via
-# --build-arg when rotating widgets; empty disables the login widget.
-ARG VITE_TURNSTILE_SITEKEY=0x4AAAAAAFd5g47sIgnudkiX
+# Public Turnstile sitekey, baked into the SPA at build time. Deliberately
+# NO default: it is a per-deployment value (the widget is bound to the
+# dashboard's hostname) and belongs in the operator's inventory via
+# --build-arg. Empty/unset = the login page ships WITHOUT the widget (the
+# SPA treats an empty key as "no human verification") — pair that with an
+# unset TURNSTILE_SECRET on the dashboard, or the server gate 403s every
+# login that has no token to check.
+ARG VITE_TURNSTILE_SITEKEY=
 ENV VITE_TURNSTILE_SITEKEY=$VITE_TURNSTILE_SITEKEY
 RUN npm run build
 

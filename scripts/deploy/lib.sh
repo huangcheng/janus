@@ -47,3 +47,8 @@ ssh_node() {
     local host="$1"; shift
     timeout "${SSH_TIMEOUT:-300}" ssh -o ConnectTimeout=10 -o BatchMode=yes "$host" "$@"
 }
+
+# Turnstile roll-guard predicates (side-effect-free; also sourced by the
+# deprecated dashboard/scripts/deploy_prod.sh): scripts/deploy/turnstile_guard.sh
+# shellcheck source=turnstile_guard.sh
+. "${BASH_SOURCE[0]%/*}/turnstile_guard.sh"

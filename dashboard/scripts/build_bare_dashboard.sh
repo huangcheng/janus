@@ -165,6 +165,10 @@ else
     docker volume inspect "$SPA_VOL" > /dev/null 2>&1 || docker volume create "$SPA_VOL" > /dev/null
     NPM_ENV=()
     [ -z "${NPM_CONFIG_REGISTRY:-}" ] || NPM_ENV+=(-e "NPM_CONFIG_REGISTRY=$NPM_CONFIG_REGISTRY")
+    # The public Turnstile sitekey is baked into the SPA by Vite from the
+    # env; forward it into the build container like the registry, or a
+    # key set by the operator silently produces a widget-less login page.
+    [ -z "${VITE_TURNSTILE_SITEKEY:-}" ] || NPM_ENV+=(-e "VITE_TURNSTILE_SITEKEY=$VITE_TURNSTILE_SITEKEY")
     # Bind-mount pattern (same discipline as the janus repo's build
     # scripts — binary stdin pipes into docker run -i are NOT reliable
     # on Windows hosts): spa/ mounted at /spa, a named volume shadows
