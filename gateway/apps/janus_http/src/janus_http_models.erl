@@ -2,6 +2,13 @@
 -behaviour(cowboy_handler).
 
 -export([init/2]).
+%% Exported for EUnit characterization of the OpenAI + Anthropic /v1/models contract.
+-export([auth_opts/0, list_envelope/1, model_entry/2]).
+
+-spec auth_opts() -> map().
+auth_opts() ->
+    %% Shared by OpenAI (Bearer) and Anthropic (x-api-key) clients.
+    #{allow_x_api_key => true}.
 
 init(Req0, State) ->
     erase(janus_req_counted),
@@ -13,7 +20,7 @@ init(Req0, State) ->
     %% CLEAR any log context left by the previous request on this
     %% keep-alive process, or its log lines would claim a foreign trace.
     ok = janus_trace:clear_log_context(),
-    case janus_http_auth:require_agent(Req1) of
+    case janus_http_auth:require_agent(Req1, auth_opts()) of
         {ok, Agent, Req2} ->
             %% Exact-match route yields path_info = undefined; the
             %% [...] route yields a (possibly empty) segment list.
@@ -38,7 +45,7 @@ reply_list(Agent, Req2, State) ->
                 logger:error(#{what => models_handler_crash, class => C, reason => R, stack => S}),
                 exit({models_handler_crash, R})
         end,
-    Body = thoas:encode(#{object => <<"list">>, data => Data}),
+    Body = thoas:encode(list_envelope(Data)),
     %% Unary REST JSON (the union listing can be large) — the
     %% downstream gzip seam (spec F6/D8).
     Req = janus_downstream_enc:reply(
@@ -213,21 +220,63 @@ model_entry(Name, Meta) when map_size(Meta) =:= 0 ->
 model_entry(Name, Meta) ->
     %% Meta carries the upstream's own binary keys; the base map uses
     %% atom keys, so maps:merge would keep BOTH spellings of id/object/
-    %% owned_by and thoas would emit duplicate JSON keys (parsers then
-    %% pick arbitrarily). Drop the identity keys — and the timestamp
-    %% spellings, replaced by our own spec-valid `created` — from Meta
-    %% first.
+    %% owned_by/type/display_name and thoas would emit duplicate JSON
+    %% keys (parsers then pick arbitrarily). Drop the identity keys —
+    %% and the timestamp spellings, replaced by our own spec-valid
+    %% `created` — from Meta first.
+    Base0 = base_entry(Name),
+    Base1 =
+        case maps:get(<<"display_name">>, Meta, undefined) of
+            DN when is_binary(DN), DN =/= <<>> -> Base0#{display_name => DN};
+            _ -> Base0
+        end,
     Base = maps:merge(
-        base_entry(Name),
+        Base1,
         maps:without(
-            [<<"id">>, <<"object">>, <<"owned_by">>, <<"created">>, <<"created_at">>],
+            [
+                <<"id">>,
+                <<"object">>,
+                <<"owned_by">>,
+                <<"type">>,
+                <<"display_name">>,
+                <<"created">>,
+                <<"created_at">>
+            ],
             Meta
         )
     ),
     anthropic_aliases(Base#{created => created_int(Meta)}).
 
 base_entry(Name) ->
-    #{id => Name, object => <<"model">>, owned_by => <<"janus">>, created => 0}.
+    #{
+        id => Name,
+        object => <<"model">>,
+        type => <<"model">>,
+        display_name => Name,
+        owned_by => <<"janus">>,
+        created => 0
+    }.
+
+%% OpenAI (`object: "list"`, `data`) + Anthropic (`data`, `has_more`,
+%% `first_id`, `last_id`) list envelope.
+-spec list_envelope([map()]) -> map().
+list_envelope([]) ->
+    #{
+        object => <<"list">>,
+        data => [],
+        has_more => false,
+        first_id => null,
+        last_id => null
+    };
+list_envelope([#{id := FirstId} | _] = Data) ->
+    #{id := LastId} = lists:last(Data),
+    #{
+        object => <<"list">>,
+        data => Data,
+        has_more => false,
+        first_id => FirstId,
+        last_id => LastId
+    }.
 
 created_int(#{<<"created">> := I}) when is_integer(I) -> I;
 created_int(#{<<"created_at">> := I}) when is_integer(I) -> I;

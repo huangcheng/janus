@@ -1,6 +1,7 @@
 %%%-------------------------------------------------------------------
 %%% @doc Agent API key auth for Cowboy handlers.
-%%% Bearer preferred; `/v1/messages` may also send `x-api-key`.
+%%% Bearer preferred; Anthropic-compatible routes (`/v1/messages`,
+%%% `/v1/messages/count_tokens`, `/v1/models`) may also send `x-api-key`.
 %%% @end
 %%%-------------------------------------------------------------------
 -module(janus_http_auth).
