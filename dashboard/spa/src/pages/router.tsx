@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useState } from "react"
+import { Fragment, useEffect, useMemo, useState, type ReactNode } from "react"
 import { ChevronDown, ChevronRight, GripVertical, Plus, Power, Search, SlidersHorizontal, Trash2, Unlink, X } from "lucide-react"
 import { toast } from "sonner"
 import {
@@ -536,7 +536,43 @@ type EntitlementGates = { hide_unentitled: boolean; strict: boolean }
  *  /v1/models; `strict` refuses dispatch (503 model_entitlement_unavailable)
  *  instead of failing open onto a denied key. Nothing is written to the
  *  catalog: a new key or a console activation restores a name on the next
- *  carrier reload. */
+ *  carrier reload.
+ *
+ *  One labelled checkbox per gate, stacked. Side-by-side pills that named
+ *  the current state read as a pick-one pair of modes, and clicking the
+ *  pill that named a state turned that state off. */
+const ENTITLEMENT_GATES: {
+  key: keyof EntitlementGates
+  name: string
+  label: ReactNode
+  description: ReactNode
+}[] = [
+  {
+    key: "hide_unentitled",
+    name: "Hide unentitled names",
+    label: (
+      <>
+        Hide unentitled names from <code>/v1/models</code>
+      </>
+    ),
+    description:
+      "Model list only. Clients stop seeing such a name; a direct call to it still dispatches as before.",
+  },
+  {
+    key: "strict",
+    name: "Refuse dispatch",
+    label: "Refuse dispatch to unentitled names",
+    description: (
+      <>
+        Dispatch only. A call to such a name answers{" "}
+        <code>503 model_entitlement_unavailable</code> instead of being sent into a denied
+        key, after every other route and name has been tried. The name stays listed unless
+        hidden above.
+      </>
+    ),
+  },
+]
+
 function EntitlementGatesCard() {
   const [cfg, setCfg] = useState<EntitlementGates | null>(null)
   useEffect(() => {
@@ -544,14 +580,14 @@ function EntitlementGatesCard() {
       .then((r) => setCfg(r.config))
       .catch(() => setCfg(null))
   }, [])
-  const flip = async (k: keyof EntitlementGates) => {
+  const save = async (k: keyof EntitlementGates, value: boolean) => {
     if (!cfg) return
     const prev = cfg
-    const next = { ...cfg, [k]: !cfg[k] }
-    setCfg(next)
+    setCfg({ ...cfg, [k]: value })
+    const gate = ENTITLEMENT_GATES.find((g) => g.key === k)
     try {
-      await api("/settings/entitlement", { method: "PUT", body: { [k]: next[k] } })
-      toast.success(`Entitlement gate updated: ${k} = ${String(next[k])}`)
+      await api("/settings/entitlement", { method: "PUT", body: { [k]: value } })
+      toast.success(`${gate?.name ?? k}: ${value ? "on" : "off"}`)
     } catch (e: any) {
       setCfg(prev)
       toast.error(e.message)
@@ -562,37 +598,31 @@ function EntitlementGatesCard() {
       <CardHeader className="border-b">
         <CardTitle>Entitlement gates</CardTitle>
         <CardDescription>
-          Both default off. One entitled key keeps a name visible and routable; only a name
-          whose every enabled key is freshly denied is affected.
+          Two independent switches, both off by default — either, both or neither may be on.
+          Each acts only on a name whose every enabled key is freshly denied; one entitled key
+          keeps a name visible and routable.
         </CardDescription>
       </CardHeader>
-      <CardContent className="flex flex-wrap items-center gap-x-8 gap-y-3">
-        <div className="flex items-center gap-3">
-          <Button
-            size="xs"
-            variant={cfg?.hide_unentitled ? "secondary" : "outline"}
-            disabled={!cfg}
-            onClick={() => flip("hide_unentitled")}
-          >
-            {cfg?.hide_unentitled ? "Hidden from /v1/models" : "Listed in /v1/models"}
-          </Button>
-          <span className="text-xs text-muted-foreground">
-            hide names no entitled key can serve
-          </span>
-        </div>
-        <div className="flex items-center gap-3">
-          <Button
-            size="xs"
-            variant={cfg?.strict ? "secondary" : "outline"}
-            disabled={!cfg}
-            onClick={() => flip("strict")}
-          >
-            {cfg?.strict ? "Strict: refuse dispatch" : "Fail-open: dispatch anyway"}
-          </Button>
-          <span className="text-xs text-muted-foreground">
-            answer 503 instead of sending into a denied key
-          </span>
-        </div>
+      <CardContent className="flex flex-col gap-5">
+        {ENTITLEMENT_GATES.map((g) => (
+          <Field key={g.key}>
+            <div className="flex items-start gap-2.5">
+              <Checkbox
+                id={`entitlement-${g.key}`}
+                checked={cfg?.[g.key] === true}
+                disabled={!cfg}
+                onCheckedChange={(v) => save(g.key, v === true)}
+                className="mt-0.5"
+              />
+              <div className="flex min-w-0 flex-1 flex-col gap-1">
+                <FieldLabel htmlFor={`entitlement-${g.key}`} className="cursor-pointer">
+                  {g.label}
+                </FieldLabel>
+                <FieldDescription>{g.description}</FieldDescription>
+              </div>
+            </div>
+          </Field>
+        ))}
       </CardContent>
     </Card>
   )
