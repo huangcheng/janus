@@ -240,12 +240,17 @@ model_entry(Name, Meta) ->
                 <<"type">>,
                 <<"display_name">>,
                 <<"created">>,
-                <<"created_at">>
+                <<"created_at">>,
+                <<"lifecycle">>
             ],
             Meta
         )
     ),
-    anthropic_aliases(Base#{created => created_int(Meta)}).
+    Created = created_int(Meta),
+    anthropic_aliases(Base#{
+        created => Created,
+        created_at => created_at_iso(Meta, Created)
+    }).
 
 base_entry(Name) ->
     #{
@@ -254,7 +259,9 @@ base_entry(Name) ->
         type => <<"model">>,
         display_name => Name,
         owned_by => <<"janus">>,
-        created => 0
+        created => 0,
+        created_at => <<"1970-01-01T00:00:00Z">>,
+        lifecycle => <<"active">>
     }.
 
 %% OpenAI (`object: "list"`, `data`) + Anthropic (`data`, `has_more`,
@@ -281,6 +288,15 @@ list_envelope([#{id := FirstId} | _] = Data) ->
 created_int(#{<<"created">> := I}) when is_integer(I) -> I;
 created_int(#{<<"created_at">> := I}) when is_integer(I) -> I;
 created_int(_) -> 0.
+
+%% Anthropic's `ModelInfo.created_at` requires an RFC 3339 datetime string.
+%% Preserve an upstream ISO string when valid, else derive from the unix int.
+created_at_iso(#{<<"created_at">> := S}, _Created) when is_binary(S), byte_size(S) >= 10 ->
+    S;
+created_at_iso(_Meta, Created) when is_integer(Created), Created >= 0 ->
+    list_to_binary(calendar:system_time_to_rfc3339(Created, [{unit, second}, {offset, "Z"}]));
+created_at_iso(_Meta, _Created) ->
+    <<"1970-01-01T00:00:00Z">>.
 
 anthropic_aliases(#{<<"context_length">> := C} = M) when is_integer(C) ->
     anthropic_aliases_out(M#{<<"max_input_tokens">> => C});

@@ -923,6 +923,13 @@ convert_anthropic_messages(Msgs) ->
 
 convert_anthropic_messages([], Acc) ->
     {ok, lists:reverse(Acc)};
+convert_anthropic_messages([#{<<"role">> := <<"system">>, <<"content">> := C} | Rest], Acc) ->
+    case content_as_text(C) of
+        {ok, T} ->
+            convert_anthropic_messages(Rest, [#{<<"role">> => <<"system">>, <<"content">> => T} | Acc]);
+        error ->
+            {error, {translate_unsupported, <<"invalid system content">>}}
+    end;
 convert_anthropic_messages([#{<<"role">> := <<"user">>, <<"content">> := C} | Rest], Acc) ->
     case expand_user_content(C, Acc) of
         {ok, Acc2} -> convert_anthropic_messages(Rest, Acc2);
@@ -2342,7 +2349,21 @@ chat_resp_to_messages(Map) ->
     case Choices of
         [#{<<"message">> := Msg} = Ch | _] ->
             case assistant_to_anthropic(Msg) of
-                {ok, #{<<"content">> := Content}} ->
+                {ok, #{<<"content">> := Content0}} ->
+                    Content =
+                        case maps:get(<<"reasoning_content">>, Msg, undefined) of
+                            R when is_binary(R), R =/= <<>> ->
+                                [
+                                    #{
+                                        <<"type">> => <<"thinking">>,
+                                        <<"thinking">> => R,
+                                        <<"signature">> => <<>>
+                                    }
+                                    | Content0
+                                ];
+                            _ ->
+                                Content0
+                        end,
                     Stop =
                         case maps:get(<<"finish_reason">>, Ch, <<"stop">>) of
                             <<"tool_calls">> -> <<"tool_use">>;
@@ -2860,7 +2881,16 @@ chat_frame(Map) ->
     iolist_to_binary([<<"data: ">>, thoas:encode(Map), <<"\n\n">>]).
 
 anthropic_frame(Event, Map) ->
-    iolist_to_binary([<<"event: ">>, Event, <<"\ndata: ">>, thoas:encode(Map), <<"\n\n">>]).
+    %% Anthropic's Messages streaming schema tags every SSE data object with
+    %% `"type": "<event>"` (e.g. `content_block_start`, `content_block_delta`,
+    %% `content_block_stop`). Strict SDKs / Rust serde clients deserialize the
+    %% `data:` payload as a tagged enum on `type` and reject frames without it.
+    Payload =
+        case maps:is_key(<<"type">>, Map) of
+            true -> Map;
+            false -> Map#{<<"type">> => Event}
+        end,
+    iolist_to_binary([<<"event: ">>, Event, <<"\ndata: ">>, thoas:encode(Payload), <<"\n\n">>]).
 
 %% Phase-2 ->responses face: same event-framed shape (the terminal
 %% EVENT is the terminator — no chat [DONE] on this face, C1).
@@ -3422,6 +3452,7 @@ anthropic_ensure_start(D, St) ->
             bin_or(maps:get(<<"model">>, D, undefined), bin_or(St#sse_st.model, <<"unknown">>)),
         <<"content">> => [],
         <<"stop_reason">> => null,
+        <<"stop_sequence">> => null,
         <<"usage">> => Usage#{<<"output_tokens">> => 0}
     },
     Frame = anthropic_frame(
@@ -3755,8 +3786,14 @@ open_block_and_delta(Kind, TextField, Text, St, Acc) ->
                 Idx = St0#sse_st.next_block,
                 BlockField =
                     case Kind of
-                        text -> #{<<"type">> => <<"text">>, <<"text">> => <<>>};
-                        thinking -> #{<<"type">> => <<"thinking">>, <<"thinking">> => <<>>}
+                        text ->
+                            #{<<"type">> => <<"text">>, <<"text">> => <<>>};
+                        thinking ->
+                            #{
+                                <<"type">> => <<"thinking">>,
+                                <<"thinking">> => <<>>,
+                                <<"signature">> => <<>>
+                            }
                     end,
                 Start = anthropic_frame(
                     <<"content_block_start">>,
@@ -3813,19 +3850,15 @@ anthropic_pending_stop(St) ->
         end,
     Usage =
         case St#sse_st.out_tokens of
-            undefined -> Usage1;
-            Out -> Usage1#{<<"output_tokens">> => Out}
+            Out when is_integer(Out) -> Usage1#{<<"output_tokens">> => Out};
+            _ -> Usage1#{<<"output_tokens">> => 0}
         end,
     StopReason = stop_reason_of(St),
-    DeltaPart = #{
+    Map = #{
         <<"type">> => <<"message_delta">>,
-        <<"delta">> => #{<<"stop_reason">> => StopReason, <<"stop_sequence">> => null}
+        <<"delta">> => #{<<"stop_reason">> => StopReason, <<"stop_sequence">> => null},
+        <<"usage">> => Usage
     },
-    Map =
-        case map_size(Usage) of
-            0 -> DeltaPart;
-            _ -> DeltaPart#{<<"usage">> => Usage}
-        end,
     {[anthropic_frame(<<"message_delta">>, Map)], St#sse_st{usage_sent = true}}.
 
 merge_tokens(St, In, Out) ->
@@ -4888,7 +4921,9 @@ responses_open_block(text, St) ->
     responses_open_block_new(text, #{<<"type">> => <<"text">>, <<"text">> => <<>>}, St);
 responses_open_block(thinking, St) ->
     responses_open_block_new(
-        thinking, #{<<"type">> => <<"thinking">>, <<"thinking">> => <<>>}, St
+        thinking,
+        #{<<"type">> => <<"thinking">>, <<"thinking">> => <<>>, <<"signature">> => <<>>},
+        St
     ).
 
 responses_open_block_new(Kind, Block, St) ->

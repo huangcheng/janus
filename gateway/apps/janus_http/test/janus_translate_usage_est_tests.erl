@@ -53,7 +53,142 @@ anthropic_start_estimated_test() ->
     ?assertEqual(<<"message_start">>, Ev),
     Usage = maps:get(<<"usage">>, maps:get(<<"message">>, Data)),
     ?assertEqual(300, maps:get(<<"input_tokens">>, Usage)),
-    ?assertEqual(true, maps:get(<<"janus_estimated">>, Usage)).
+    ?assertEqual(true, maps:get(<<"janus_estimated">>, Usage)),
+    ?assertEqual(null, maps:get(<<"stop_sequence">>, maps:get(<<"message">>, Data))).
+
+%% Every Anthropic SSE frame must carry `"type": "<event>"` inside its JSON
+%% `data:` payload so strict tagged-enum parsers (e.g. Rust serde / Delta) accept
+%% `content_block_start`, `content_block_delta`, `content_block_stop`, etc.
+anthropic_sse_frames_include_type_tag_test() ->
+    St0 = janus_protocol_translate:new_sse_st(10),
+    Chunk1 = #{
+        type => <<"chunk">>,
+        data => #{
+            <<"id">> => <<"chatcmpl-1">>,
+            <<"model">> => <<"m">>,
+            <<"choices">> => [#{<<"index">> => 0, <<"delta">> => #{<<"content">> => <<"hi">>}}]
+        }
+    },
+    Chunk2 = #{
+        type => <<"chunk">>,
+        data => #{
+            <<"id">> => <<"chatcmpl-1">>,
+            <<"model">> => <<"m">>,
+            <<"choices">> => [#{<<"index">> => 0, <<"delta">> => #{}, <<"finish_reason">> => <<"stop">>}]
+        }
+    },
+    {ok, F1, St1} = janus_protocol_translate:translate_sse(
+        anthropic_messages, openai_chat, Chunk1, St0
+    ),
+    {ok, F2, St2} = janus_protocol_translate:translate_sse(
+        anthropic_messages, openai_chat, Chunk2, St1
+    ),
+    {ok, F3, _St3} = janus_protocol_translate:translate_sse(
+        anthropic_messages, openai_chat, #{type => <<"done">>}, St2
+    ),
+    Frames = F1 ++ F2 ++ F3,
+    Events = [
+        begin
+            {ok, Ev, Json} = parse_anthropic_frame(F),
+            ?assertEqual(Ev, maps:get(<<"type">>, Json, missing)),
+            Ev
+        end
+     || F <- Frames
+    ],
+    ?assert(lists:member(<<"message_start">>, Events)),
+    ?assert(lists:member(<<"content_block_start">>, Events)),
+    ?assert(lists:member(<<"content_block_delta">>, Events)),
+    ?assert(lists:member(<<"content_block_stop">>, Events)),
+    ?assert(lists:member(<<"message_delta">>, Events)),
+    ?assert(lists:member(<<"message_stop">>, Events)).
+
+%% Thinking blocks on both streaming and non-streaming Anthropic responses must
+%% include a string `signature`, and `message_delta` must always include an
+%% integer `usage.output_tokens` even when upstream omits usage.
+anthropic_thinking_signature_and_delta_usage_test() ->
+    %% Non-streaming chat -> anthropic with reasoning_content
+    ChatResp = #{
+        <<"id">> => <<"chatcmpl-t1">>,
+        <<"model">> => <<"m">>,
+        <<"choices">> => [
+            #{
+                <<"index">> => 0,
+                <<"finish_reason">> => <<"stop">>,
+                <<"message">> => #{
+                    <<"role">> => <<"assistant">>,
+                    <<"reasoning_content">> => <<"step 1">>,
+                    <<"content">> => <<"answer">>
+                }
+            }
+        ],
+        <<"usage">> => #{<<"prompt_tokens">> => 5, <<"completion_tokens">> => 3}
+    },
+    {ok, AnthroResp} = janus_protocol_translate:translate_response(
+        anthropic_messages, openai_chat, ChatResp
+    ),
+    [ThinkBlk, TextBlk] = maps:get(<<"content">>, AnthroResp),
+    ?assertEqual(<<"thinking">>, maps:get(<<"type">>, ThinkBlk)),
+    ?assertEqual(<<"step 1">>, maps:get(<<"thinking">>, ThinkBlk)),
+    ?assertEqual(<<>>, maps:get(<<"signature">>, ThinkBlk)),
+    ?assertEqual(<<"text">>, maps:get(<<"type">>, TextBlk)),
+    %% Streaming chat -> anthropic with reasoning_content and NO upstream usage
+    St0 = janus_protocol_translate:new_sse_st(0),
+    Chunk1 = #{
+        type => <<"chunk">>,
+        data => #{
+            <<"id">> => <<"chatcmpl-t2">>,
+            <<"model">> => <<"m">>,
+            <<"choices">> => [
+                #{<<"index">> => 0, <<"delta">> => #{<<"reasoning_content">> => <<"hmm">>}}
+            ]
+        }
+    },
+    Chunk2 = #{
+        type => <<"chunk">>,
+        data => #{
+            <<"id">> => <<"chatcmpl-t2">>,
+            <<"model">> => <<"m">>,
+            <<"choices">> => [#{<<"index">> => 0, <<"delta">> => #{}, <<"finish_reason">> => <<"stop">>}]
+        }
+    },
+    {ok, F1, St1} = janus_protocol_translate:translate_sse(
+        anthropic_messages, openai_chat, Chunk1, St0
+    ),
+    {ok, F2, St2} = janus_protocol_translate:translate_sse(
+        anthropic_messages, openai_chat, Chunk2, St1
+    ),
+    {ok, F3, _} = janus_protocol_translate:translate_sse(
+        anthropic_messages, openai_chat, #{type => <<"done">>}, St2
+    ),
+    Parsed = [parse_anthropic_frame(F) || F <- F1 ++ F2 ++ F3],
+    [{ok, <<"content_block_start">>, StartData}] = [
+        P
+     || {ok, <<"content_block_start">>, _} = P <- Parsed
+    ],
+    ?assertEqual(<<>>, maps:get(<<"signature">>, maps:get(<<"content_block">>, StartData))),
+    [{ok, <<"message_delta">>, DeltaData}] = [
+        P
+     || {ok, <<"message_delta">>, _} = P <- Parsed
+    ],
+    ?assertEqual(0, maps:get(<<"output_tokens">>, maps:get(<<"usage">>, DeltaData))).
+
+%% Claude Code CLI may include `role: "system"` entries inside `messages`.
+anthropic_system_role_in_messages_test() ->
+    Req = #{
+        <<"model">> => <<"m">>,
+        <<"max_tokens">> => 16,
+        <<"messages">> => [
+            #{<<"role">> => <<"system">>, <<"content">> => <<"be brief">>},
+            #{<<"role">> => <<"user">>, <<"content">> => <<"hi">>}
+        ]
+    },
+    {ok, Out} = janus_protocol_translate:translate_request(
+        anthropic_messages, openai_chat, Req
+    ),
+    [SysMsg, UserMsg] = maps:get(<<"messages">>, Out),
+    ?assertEqual(<<"system">>, maps:get(<<"role">>, SysMsg)),
+    ?assertEqual(<<"be brief">>, maps:get(<<"content">>, SysMsg)),
+    ?assertEqual(<<"user">>, maps:get(<<"role">>, UserMsg)).
 
 %% estimator: ASCII /4 + non-ASCII *3/4 over text content only
 est_ascii_test() ->

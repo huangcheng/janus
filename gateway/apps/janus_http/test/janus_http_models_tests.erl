@@ -74,6 +74,8 @@ model_entry_anthropic_parity_no_duplicate_keys_test() ->
     ?assertEqual(<<"Claude Sonnet">>, maps:get(display_name, Entry)),
     ?assertEqual(<<"janus">>, maps:get(owned_by, Entry)),
     ?assertEqual(1700000000, maps:get(created, Entry)),
+    ?assertEqual(<<"2025-01-01T00:00:00Z">>, maps:get(created_at, Entry)),
+    ?assertEqual(<<"active">>, maps:get(lifecycle, Entry)),
     ?assertEqual(200000, maps:get(<<"max_input_tokens">>, Entry)),
     ?assertEqual(8192, maps:get(<<"max_tokens">>, Entry)),
     %% Ensure no duplicate binary + atom spellings remain in the map.
@@ -84,9 +86,12 @@ model_entry_anthropic_parity_no_duplicate_keys_test() ->
     ?assertNot(maps:is_key(<<"owned_by">>, Entry)),
     ?assertNot(maps:is_key(<<"created">>, Entry)),
     ?assertNot(maps:is_key(<<"created_at">>, Entry)),
+    ?assertNot(maps:is_key(<<"lifecycle">>, Entry)),
     %% Round-trips cleanly through JSON encoding.
     Json = thoas:encode(Entry),
     {ok, Decoded} = thoas:decode(Json),
     ?assertEqual(<<"claude-sonnet">>, maps:get(<<"id">>, Decoded)),
     ?assertEqual(<<"model">>, maps:get(<<"type">>, Decoded)),
-    ?assertEqual(<<"Claude Sonnet">>, maps:get(<<"display_name">>, Decoded)).
+    ?assertEqual(<<"Claude Sonnet">>, maps:get(<<"display_name">>, Decoded)),
+    ?assertEqual(<<"2025-01-01T00:00:00Z">>, maps:get(<<"created_at">>, Decoded)),
+    ?assertEqual(<<"active">>, maps:get(<<"lifecycle">>, Decoded)).
