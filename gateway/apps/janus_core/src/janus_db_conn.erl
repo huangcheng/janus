@@ -374,14 +374,16 @@ do_fetch_catalog(#state{mod = M, conn = C}) ->
         %% Entitlement carrier (dashboard-owned tables). POSTGRES-ONLY
         %% by design: on SQLite (or a dashboard that never ran) these
         %% queries fail and the carrier stays empty = fully fail-open.
-        %% Per-spec TTL windows are enforced HERE — reads are fresh by
-        %% construction; nothing re-checks checked_at gateway-side.
+        %% `deny`/`broken` stay active until cleared by key rotation,
+        %% successful traffic, or a re-probe (so `hide_unentitled` keeps
+        %% working when synthetic probes are disabled). `balance` is
+        %% transient and expires after 1 hour.
         {optional, key_entitlements,
             <<
                 "SELECT ke.provider_key_id, ke.model_name, ke.status, pk.provider_id "
                 "FROM key_entitlements ke "
                 "JOIN provider_keys pk ON pk.id = ke.provider_key_id "
-                "WHERE (ke.status IN ('deny','broken') AND ke.checked_at > now() - interval '24 hours') "
+                "WHERE ke.status IN ('deny','broken') "
                 "OR (ke.status = 'balance' AND ke.checked_at > now() - interval '1 hour')"
             >>,
             [provider_key_id, model_name, status, provider_id]},
