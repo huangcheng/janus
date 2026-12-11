@@ -7,26 +7,35 @@
 -module(janus_admin_auth).
 
 -export([authorize/1]).
+%% Exported for eunit: the verdict is pure over the configured token, the
+%% request headers and the peer address, so the whole admit / refuse matrix
+%% is pinned without a live listener (a refusal replies through cowboy).
+-export([verdict/2]).
 
 authorize(Req0) ->
-    case stats_token() of
-        undefined ->
-            %% No token configured: allow only loopback connections.
-            {{Ip, _Port} = _Peer} = cowboy_req:peer(Req0),
-            case is_loopback(Ip) of
+    case verdict(stats_token(), Req0) of
+        ok ->
+            ok;
+        {error, Msg} ->
+            {error, unauthorized(Req0, Msg)}
+    end.
+
+verdict(undefined, Req0) ->
+    %% No token configured: allow only loopback connections.
+    {Ip, _Port} = cowboy_req:peer(Req0),
+    case is_loopback(Ip) of
+        true -> ok;
+        false -> {error, <<"stats token not configured; loopback only">>}
+    end;
+verdict(Token, Req0) ->
+    case bearer_token(Req0) of
+        {ok, Got} ->
+            case token_eq(Got, Token) of
                 true -> ok;
-                false -> {error, unauthorized(Req0, <<"stats token not configured; loopback only">>)}
+                false -> {error, <<"invalid or missing stats token">>}
             end;
-        Token ->
-            case bearer_token(Req0) of
-                {ok, Got} ->
-                    case token_eq(Got, Token) of
-                        true -> ok;
-                        false -> {error, unauthorized(Req0, <<"invalid or missing stats token">>)}
-                    end;
-                error ->
-                    {error, unauthorized(Req0, <<"invalid or missing stats token">>)}
-            end
+        error ->
+            {error, <<"invalid or missing stats token">>}
     end.
 
 bearer_token(Req) ->
