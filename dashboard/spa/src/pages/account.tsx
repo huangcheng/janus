@@ -1,4 +1,5 @@
 import { FormEvent, useCallback, useEffect, useRef, useState } from "react"
+import Avatar from "@winkfold/avatars"
 import QRCode from "qrcode"
 import { toast } from "sonner"
 import {
@@ -272,8 +273,8 @@ export function Account() {
           beside it (which wrapped labels and looked detached). */}
       <section className="grid gap-5 rounded-xl border bg-card p-5 shadow-xs lg:grid-cols-[minmax(0,1fr)_auto] lg:items-center lg:gap-8">
         <div className="flex min-w-0 items-center gap-4">
-          <div className="grid size-12 shrink-0 place-items-center rounded-xl bg-primary text-lg font-semibold text-primary-foreground shadow-xs">
-            {(status?.username ?? "?").slice(0, 1).toUpperCase()}
+          <div className="shrink-0">
+            <Avatar name={status?.username ?? "operator"} size={48} shape="squircle" interactive />
           </div>
           <div className="min-w-0">
             <h2 className="truncate text-base font-semibold tracking-tight">{status?.username ?? "…"}</h2>

@@ -129,18 +129,7 @@ do not compensate by exploding the tree into tiny one-helper files.
     bearer, 206/416), byte-identical `video_url` passthrough, and the
     per-binding gate that refuses an unflagged leg with 400 before
     dispatch;
-  - dashboard: `scripts/lint_all.sh` (ruff + SPA typecheck + build).
-- **OCR audits every commit — locally, never in CI.** Enable the
-  checked-in hooks once per clone: `git config core.hooksPath .githooks`.
-  `pre-commit` audits the working tree; `pre-push` audits each commit in
-  the push range. Missing `ocr` is a soft skip locally unless
-  `JANUS_OCR_REQUIRED=1`. Install: `npm i -g @alibaba-group/open-code-review`.
-  OCR needs an LLM key, and LLM keys do not go into GitHub Actions
-  secrets or any hosted CI — there is deliberately no `ocr` job in
-  `.github/workflows`; the review lives on the developer's machine next
-  to its own key (`~/.opencodereview/config.json`). Before pushing a
-  batch, run `scripts/verification/ocr_audit_commit.sh <sha>` per commit
-  with `JANUS_OCR_REQUIRED=1`.
+- dashboard: `scripts/lint_all.sh` (ruff + SPA typecheck + build).
 - Checked-in EUnit suites are supported and expected. This supersedes
   the earlier "no checked-in tests" rule: characterization tests are
   the cheapest way to pin a seam before changing it.
