@@ -182,6 +182,31 @@ async def poll_sched(stats_host: str, stats_port: int, token: str | None = None)
         return {"ok": False, "error": str(e)}
 
 
+async def poll_path(
+    stats_host: str, stats_port: int, path: str, token: str | None = None
+) -> dict[str, Any]:
+    """Poll one JSON path on a node's admin plane (/stats/health,
+    /stats/flow). Returns {ok, body} or {ok: False, status, error}. A 404
+    keeps its status so the caller can tell "knob off / image predates
+    the endpoint" from an unreachable node.
+
+    Token must already be resolved by the caller through egress policy;
+    None means no Authorization header (loopback / policy-off empty).
+    """
+    url = stats_url(stats_host, stats_port, path)
+    client = egress.pinned_async_client(stats_host, timeout=5.0, verify=_tls_verify())
+    if client is None:
+        return {"ok": False, "error": "egress: stats_host failed the connect-time classification"}
+    try:
+        async with client, client.stream("GET", url, headers=_auth_headers(token)) as resp:
+            if resp.status_code == 200:
+                data = json.loads(await egress.read_body_capped(resp))
+                return {"ok": True, "body": data}
+            return {"ok": False, "status": resp.status_code, "error": f"http {resp.status_code}"}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
 async def poll_node_pair(
     node_id: int, stats_host: str, stats_port: int, token: str | None = None
 ) -> tuple[dict[str, Any], dict[str, Any]]:

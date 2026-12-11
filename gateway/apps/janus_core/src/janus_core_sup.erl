@@ -34,6 +34,10 @@ master_children() ->
             %% Ops event ring BEFORE lb/config/model_sync: those emit
             %% cool/task events into it (failure-observability §4.2).
             ops_tail_child(),
+            %% Per-pick flow ring (Flow page, knob-gated default off).
+            %% Master only: the worker pick it samples is a master-side
+            %% decision, so a worker never pushes into it.
+            flow_tail_child(),
             %% Task runner (terminal-once guard + tasks[] snapshot) right
             %% after the ring it pushes to, before model_sync wraps in it.
             task_run_child(),
@@ -153,6 +157,16 @@ ops_tail_child() ->
         shutdown => 5000,
         type => worker,
         modules => [janus_ops_tail]
+    }.
+
+flow_tail_child() ->
+    #{
+        id => janus_flow_tail,
+        start => {janus_flow_tail, start_link, []},
+        restart => permanent,
+        shutdown => 5000,
+        type => worker,
+        modules => [janus_flow_tail]
     }.
 
 task_run_child() ->

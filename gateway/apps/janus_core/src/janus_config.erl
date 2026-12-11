@@ -362,6 +362,7 @@ distribute_settings(Rows) ->
     maybe_clear_absent(Present, <<"fleet">>, fun janus_sched_knobs:put_fleet_raw/1),
     maybe_clear_absent(Present, <<"worker_capacity">>, fun clear_worker_capacity/1),
     maybe_clear_absent(Present, <<"telemetry">>, fun clear_telemetry/1),
+    maybe_clear_absent(Present, <<"flow_tail">>, fun clear_flow_tail/1),
     lists:foreach(
         fun
             (#{key := <<"failover">>, value := V}) ->
@@ -623,6 +624,35 @@ distribute_settings(Rows) ->
                             what => janus_settings_bad_value, key => auto_router_reorder
                         })
                 end;
+            %% Per-pick flow ring knob (Flow page): {"enabled": bool}.
+            %% Missing = OFF (shipped default); janus_flow_tail:enabled/0
+            %% reads the PT and falls back to JANUS_FLOW_TAIL. A valid
+            %% JSON object without a boolean FAILS CLOSED — erase +
+            %% warning, like telemetry: an operator who replaced the row
+            %% must not leave the ring recording on a value they believe
+            %% they changed.
+            (#{key := <<"flow_tail">>, value := V}) ->
+                case decode_json(V) of
+                    {ok, #{<<"enabled">> := Flag} = Map} when is_boolean(Flag) ->
+                        %% GATED on a real change: persistent_term:put/2
+                        %% is VM-wide and this clause re-enters on EVERY
+                        %% generation bump (same reasoning as
+                        %% worker_capacity above).
+                        Old = persistent_term:get({janus, flow_tail_cfg}, undefined),
+                        Old =/= Map andalso persistent_term:put({janus, flow_tail_cfg}, Map),
+                        ok;
+                    {ok, Map} when is_map(Map) ->
+                        _ = persistent_term:erase({janus, flow_tail_cfg}),
+                        logger:warning(#{
+                            what => janus_settings_bad_value,
+                            key => flow_tail,
+                            action => flow_tail_disabled
+                        });
+                    _ ->
+                        logger:warning(#{
+                            what => janus_settings_bad_value, key => flow_tail
+                        })
+                end;
             (_) ->
                 ok
         end,
@@ -697,6 +727,14 @@ validate_ratio(R) -> {error, {bad_sampling_ratio, R}}.
 -spec clear_telemetry(term()) -> ok.
 clear_telemetry(_Present) ->
     persistent_term:erase({janus, telemetry_cfg}),
+    ok.
+
+%% Absent flow_tail row => back to the boot env (JANUS_FLOW_TAIL), which
+%% is what a fresh boot resolves. erase/1 on a missing key returns false
+%% and costs nothing.
+-spec clear_flow_tail(term()) -> ok.
+clear_flow_tail(_Present) ->
+    _ = persistent_term:erase({janus, flow_tail_cfg}),
     ok.
 
 -spec clear_worker_capacity(undefined) -> ok.

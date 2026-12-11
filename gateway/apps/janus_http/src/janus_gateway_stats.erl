@@ -5,6 +5,10 @@
 %%% GET /stats/logs — recent log events (from janus_log_tail)
 %%% GET /stats/ops-events — cursor-drainable ops ring (janus_ops_tail;
 %%%                    ?boot_id=&after_idx=&limit=, failure-observability §4.2)
+%%% GET /stats/flow — per-pick ring page (janus_flow_tail; same
+%%%                    cursor contract as ops-events). Master only, and
+%%%                    only while the flow_tail knob is on: 404
+%%%                    `flow_tail_disabled` otherwise.
 %%% GET /stats/health — failure-observability live snapshot (spec
 %%%                    2026-10-13 §4.1): boot_id, cool[]/cool_ids[],
 %%%                    rates[]/degraded_ids/rates_evicted from
@@ -94,7 +98,7 @@ handle(<<"GET">>, [], Req) ->
     },
     %% `fleet` appears ONLY when the knob is on (spec Part C) — knob-off
     %% /stats is byte-identical to today's.
-    Stats = maybe_fleet(Stats0),
+    Stats = maybe_flow(maybe_fleet(Stats0)),
     reply_json(200, Stats, Req);
 handle(<<"GET">>, [<<"fleet">>], Req) ->
     case fleet_on() of
@@ -135,6 +139,29 @@ handle(<<"GET">>, [<<"ops-events">>], Req) ->
                 #{error => #{code => <<"ops_tail_unavailable">>, message => <<"janus_ops_tail not running">>}},
                 Req
             )
+    end;
+handle(<<"GET">>, [<<"flow">>], Req) ->
+    %% Per-pick ring page (Flow page). Same cursor contract as
+    %% ops-events above. A knob-off node exposes no such route (404,
+    %% never an empty page: "off" and "empty" must not alias); a worker
+    %% has no janus_flow_tail (503, never a 500).
+    case flow_on() of
+        true ->
+            BootId = qs_bin(Req, <<"boot_id">>),
+            AfterIdx = qs_int(Req, <<"after_idx">>, 0, 0, 16#7FFFFFFFFFFFFFFF),
+            Limit = qs_int(Req, <<"limit">>, 500, 1, janus_flow_tail:capacity()),
+            case janus_flow_tail:recent_after(BootId, AfterIdx, Limit) of
+                {ok, Page} ->
+                    reply_json(200, Page, Req);
+                {error, _} ->
+                    reply_json(
+                        503,
+                        #{error => #{code => <<"flow_tail_unavailable">>, message => <<"janus_flow_tail not running">>}},
+                        Req
+                    )
+            end;
+        false ->
+            reply_json(404, #{error => #{code => <<"flow_tail_disabled">>}}, Req)
     end;
 handle(<<"GET">>, [<<"health">>], Req) ->
     %% Cool view FIRST: building it runs the expiry sweeper, so the
@@ -717,6 +744,27 @@ maybe_fleet(Stats) ->
     case fleet_on() of
         true -> Stats#{fleet => safe_fleet_status()};
         false -> Stats
+    end.
+
+%% `flow` appears ONLY when the flow_tail knob is on AND the ring answers
+%% — knob-off /stats is byte-identical to today's. A knob-on node whose
+%% ring is down reports nothing here rather than a block the dashboard
+%% would read as a working ring; /stats/flow answers 503 for that case.
+maybe_flow(Stats) ->
+    case flow_on() of
+        true ->
+            case janus_flow_tail:meta() of
+                {ok, Meta} -> Stats#{flow => Meta#{enabled => true}};
+                {error, _} -> Stats
+            end;
+        false ->
+            Stats
+    end.
+
+flow_on() ->
+    case catch janus_flow_tail:enabled() of
+        true -> true;
+        _ -> false
     end.
 
 %% The Part A read path is ETS/pg reads, never a gen_server call — a

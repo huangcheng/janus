@@ -131,7 +131,7 @@ call(ProviderProto, Route, _Body, Map, WantStream0, LocalFun) when is_function(L
         true ->
             Affinity = affinity_opts(Route),
             JobRef = crypto:strong_rand_bytes(16),
-            case safe_pick(pick_opts(Affinity, Route, JobRef)) of
+            case pick_and_note(Affinity, Route, JobRef) of
                 empty ->
                     LocalFun();
                 {ok, WorkerNode} ->
@@ -169,7 +169,7 @@ unary_post(Route, PathSuffix, Body, Opts, LocalFun) when
         true ->
             Affinity = affinity_opts(Route),
             JobRef = crypto:strong_rand_bytes(16),
-            case safe_pick(pick_opts(Affinity, Route, JobRef)) of
+            case pick_and_note(Affinity, Route, JobRef) of
                 empty ->
                     LocalFun();
                 {ok, WorkerNode} ->
@@ -299,6 +299,16 @@ safe_pick(Opts) ->
     catch
         _:_ -> empty
     end.
+
+%% The pick's answer is the one point where the request's tier (its
+%% process dictionary), the route the LB picked and the chosen node are
+%% all known — the seam the Flow page's ring samples. note/2 is a
+%% no-op while its knob is off and never raises, so the pick's result
+%% passes through untouched.
+pick_and_note(Affinity, Route, JobRef) ->
+    Pick = safe_pick(pick_opts(Affinity, Route, JobRef)),
+    ok = janus_flow_tail:note(Route, Pick),
+    Pick.
 
 %% Pick opts (Task C, spec Part C): affinity/region as today, plus
 %% `job_ref` (the pick's reserve loop correlates its {track} cast) and

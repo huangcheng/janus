@@ -48,5 +48,6 @@ The detailed redesign direction is recorded in `docs/superpowers/specs/2026-11-1
 ## Motion and Accessibility
 
 - Use existing 150–250ms state transitions with natural deceleration. Honor reduced motion. Do not animate layout properties or add decorative continuous motion or orchestrated page-load sequences.
+- The Flow page is the one place with continuous motion, and only while measured traffic flows: a link's weight and dash speed are its live rate relative to the busiest link, each recorded pick is one travelling dash, and an idle link is a still line. It pauses with the page, stops in a hidden tab, and renders the same data without motion under reduced motion.
 - Preserve semantic controls, visible keyboard focus, accessible dialogs, reduced-motion support, and status communication that does not rely on color alone.
 - Keep light/dark theme persistence and ensure interactive controls remain readable throughout theme transitions.

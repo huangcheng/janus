@@ -25,6 +25,7 @@ import {
   Sun,
   Terminal,
   Server,
+  Waypoints,
   Workflow,
   Wrench,
 } from "lucide-react"
@@ -185,6 +186,7 @@ const NAV = [
   { to: "/nodes", icon: Server, label: "Nodes", group: "Configure" },
   { to: "/maintenance", icon: Wrench, label: "Maintenance", group: "System" },
   { to: "/workflows", icon: Workflow, label: "Workflows", group: "System" },
+  { to: "/flow", icon: Waypoints, label: "Flow", group: "Observe" },
   { to: "/usage", icon: Activity, label: "Usage", group: "Observe" },
   { to: "/failures", icon: OctagonX, label: "Failures", group: "Observe" },
   { to: "/logs", icon: Terminal, label: "Logs", group: "Observe" },

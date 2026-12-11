@@ -8,6 +8,7 @@
         janus_model_sync,
         janus_usage,
         janus_ops_tail,
+        janus_flow_tail,
         janus_task_run,
         janus_ets_heir,
         janus_geo,

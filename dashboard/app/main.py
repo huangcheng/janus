@@ -73,6 +73,9 @@ from .routers import (
 from .routers import (
     usage as usage_router,
 )
+from .routers import (
+    flow as flow_router,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -313,6 +316,7 @@ app.include_router(entitlements_router.router, prefix="/api/entitlements", tags=
 app.include_router(alerts_router.router, prefix="/api/alerts", tags=["alerts"])
 app.include_router(maintenance.router, prefix="/api/maintenance", tags=["maintenance"])
 app.include_router(temporal_router.router, prefix="/api/temporal", tags=["temporal"])
+app.include_router(flow_router.router, prefix="/api/flow", tags=["flow"])
 
 # --- MCP server (Streamable HTTP; knob-gated, default off — see app/mcp) ---
 # Registered here, before the SPA catch-all below, so /mcp/* never falls

@@ -32,6 +32,7 @@ const Workflows = lazy(() =>
 )
 const Usage = lazy(() => import('./pages/usage').then((m) => ({ default: m.Usage })))
 const Failures = lazy(() => import('./pages/failures').then((m) => ({ default: m.Failures })))
+const Flow = lazy(() => import('./pages/flow').then((m) => ({ default: m.Flow })))
 
 const rootRoute = createRootRoute({
   component: () => (
@@ -90,6 +91,7 @@ const modelsRoute = createRoute({
 const keysRoute = createRoute({ getParentRoute: () => authLayout, path: '/keys', component: Keys })
 const usageRoute = createRoute({ getParentRoute: () => authLayout, path: '/usage', component: Usage })
 const failuresRoute = createRoute({ getParentRoute: () => authLayout, path: '/failures', component: Failures })
+const flowRoute = createRoute({ getParentRoute: () => authLayout, path: '/flow', component: Flow })
 const logsRoute = createRoute({ getParentRoute: () => authLayout, path: '/logs', component: Logs })
 const nodesRoute = createRoute({ getParentRoute: () => authLayout, path: '/nodes', component: Nodes })
 const maintenanceRoute = createRoute({
@@ -116,6 +118,7 @@ const routeTree = rootRoute.addChildren([
     keysRoute,
     usageRoute,
     failuresRoute,
+    flowRoute,
     nodesRoute,
     maintenanceRoute,
     workflowsRoute,
