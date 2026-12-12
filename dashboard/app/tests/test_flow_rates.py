@@ -74,8 +74,9 @@ def test_rate_waits_for_enough_coverage():
     assert rates == {"n": None}
 
 
-def test_a_single_sample_has_no_rate():
-    assert flow_tail.counter_rates(deque([(0, {"n": 1})]), 1_000) == ({}, False)
+def test_a_single_sample_names_the_counters_without_a_rate():
+    assert flow_tail.counter_rates(deque([(0, {"n": 1})]), 1_000) == ({"n": None}, False)
+    assert flow_tail.counter_rates(deque(), 1_000) == ({}, False)
 
 
 def test_a_restarted_counter_reads_as_no_rate():
@@ -439,7 +440,8 @@ async def test_a_restart_clears_the_counter_samples(monkeypatch):
         await flow_tail.sample(12, "h", 1, None, stats=base, counters={"n": 100})
         rebooted = dict(base, started_at=STARTED_AT + 30, uptime_sec=5)
         out = await flow_tail.sample(12, "h", 1, None, stats=rebooted, counters={"n": 3})
-        # One sample after the restart: no rate spans the restart.
-        assert out["counters"] == {} and out["ready"] is False
+        # One sample after the restart: no rate spans it. The counter is
+        # named, with no value.
+        assert out["counters"] == {"n": None} and out["ready"] is False
     finally:
         flow_tail.forget_node(12)

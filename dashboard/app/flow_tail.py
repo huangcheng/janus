@@ -145,8 +145,13 @@ def counter_rates(samples: deque, now_ms: float) -> tuple[dict[str, float | None
     went backwards — the gateway restarted, or the entity left the pool —
     reads None instead of a negative rate.
     """
-    if len(samples) < 2:
+    if not samples:
         return {}, False
+    if len(samples) < 2:
+        # Nothing to diff against yet. The counters are still named, each
+        # without a rate, so the graphs draw their nodes on the first poll
+        # instead of waiting for the second.
+        return dict.fromkeys(samples[-1][1]), False
     horizon = now_ms - WINDOW_SEC * 1000
     first_ts, first = samples[0]
     for ts, snap in samples:

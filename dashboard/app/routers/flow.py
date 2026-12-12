@@ -19,8 +19,9 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
-from .. import audit, config, database, egress, flow_tail, nodes
+from .. import audit, database, egress, flow_tail, nodes
 from ..auth import require_auth
+from ..config import config
 
 router = APIRouter()
 logger = logging.getLogger("janus.dashboard.flow")
