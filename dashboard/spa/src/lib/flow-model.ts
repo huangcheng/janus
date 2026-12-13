@@ -88,6 +88,8 @@ export type FlowEvent = {
   idx: number
   ts_ms: number
   requested: string | null
+  key_id: string | null
+  token: FlowToken
   tier: string | null
   decided: string | null
   attempt: number
@@ -97,6 +99,18 @@ export type FlowEvent = {
   outcome: "dispatched" | "local"
   node: string | null
 }
+
+/** How a pick's calling token is named on the page: its public prefix and
+ * its comment. The key itself never reaches the dashboard. `id` is null for
+ * a pick the gateway recorded without a token. */
+export type FlowToken = { id: string | null; label: string; comment: string | null }
+
+export type FlowAgent = FlowToken & { rate: FlowRate }
+
+/** The tokens seen in the window, busiest first: `any` is every pick the
+ * fleet served, `routed` only what the auto router resolved. Both are
+ * empty while the per-pick ring is off — nothing is recorded then. */
+export type FlowAgents = { any: FlowAgent[]; routed: FlowAgent[] }
 
 export type FlowRing = {
   boot_id: string | null
@@ -122,6 +136,7 @@ export type FlowSnapshot = {
   stored_enabled?: boolean | null
   router?: FlowRouter
   fleet?: FlowFleet
+  agents?: FlowAgents
   recent?: FlowEvent[]
 }
 
@@ -160,6 +175,9 @@ export type FlowNode = {
   /** Stable key, and the link endpoint the SVG layer measures. */
   key: string
   label: string
+  /** A muted second text beside the label, when there is one: a token's
+   * comment. */
+  sub?: string | null
   /** Right-aligned live rate. */
   rateText: string
   rate: FlowRate
@@ -179,9 +197,12 @@ export type FlowCardModel = {
   description: string
   badges: { label: string; tone: Tone | "accent" }[]
   meter: { segments: { share: number; className: string }[]; label: string } | null
+  /** What the left column is a list of. It decides where a pulse starts. */
+  sourceKind: "agent" | "tier" | "provider"
   sourceTitle: string
   sourceTotal: FlowRate
   sources: FlowNode[]
+  /** Under the chips: how many are not shown, or why there are none. */
   sourceMore: string | null
   sourceKeys: string[]
   hub: { label: string; sub: string | null }
@@ -227,10 +248,11 @@ function bindingTone(b: FlowBinding): Tone {
   return "ok"
 }
 
-function bindingNode(b: FlowBinding, member: { name: string }, max: number): FlowNode {
+function bindingNode(b: FlowBinding, member: { name: string; tier: Tier }, max: number): FlowNode {
   const facts = [
     // Only when the upstream id is not simply the public name.
     b.upstream ? `serves ${member.name}` : null,
+    `tier ${member.tier}`,
     b.weight !== null ? `weight ${b.weight}` : null,
     b.priority !== null ? `priority ${b.priority}` : null,
     b.attempts_1m !== null
@@ -257,9 +279,67 @@ function bindingNode(b: FlowBinding, member: { name: string }, max: number): Flo
   }
 }
 
-/** The auto-router card: tier verdicts flow in, the bindings they resolve
- * to flow out. Link endpoints are `tier:<t>`, `bind:…` and `refused`. */
-export function routerCard(r: FlowRouter, ringOn: boolean): FlowCardModel {
+/** What a card's left column is built from: the per-pick ring's state, and
+ * the snapshot's calling tokens. */
+export type CardSource = { ringOn: boolean; agents?: FlowAgents }
+
+/** `none` cannot collide with a key id: the gateway emits numbers. */
+const NO_TOKEN = "none"
+const agentKey = (id: string | null | undefined) => `agent:${id ?? NO_TOKEN}`
+const NO_CALLS = "No calls in the window"
+
+/** Under the source chips: how many are not shown, or why there are none. */
+function moreOrIdle(total: number, noun: string): string | null {
+  if (total > SOURCE_TOP) return `+${total - SOURCE_TOP} more ${noun}`
+  return total ? null : NO_CALLS
+}
+
+/** The calling tokens as source chips: busiest first, the public prefix as
+ * the label and the comment beside it. The dashboard is sent no more of a
+ * token than that. */
+function agentNodes(agents: FlowAgent[] | undefined): FlowNode[] {
+  return (agents ?? [])
+    .slice()
+    .sort((a, b) => rateFirst(a, b) || a.label.localeCompare(b.label))
+    .map((a) => ({
+      key: agentKey(a.id),
+      label: a.label,
+      sub: a.comment,
+      rateText: fmtPerMinute(a.rate),
+      rate: a.rate,
+      // Muted only when the gateway could not say who sent the pick.
+      tone: (a.id === null ? "muted" : "ok") as Tone,
+      badges: [],
+      bar: null,
+      barTone: "muted" as Tone,
+      detail:
+        [a.comment, a.id === null ? null : `key #${a.id}`]
+          .filter((fact): fact is string => !!fact)
+          .join(" · ") || null,
+    }))
+}
+
+/** Where a recorded pick starts on a card: the chip its source is shown
+ * as, or null when that chip is not on screen. */
+function sourceOf(model: FlowCardModel, e: FlowEvent): string | null {
+  const key =
+    model.sourceKind === "agent"
+      ? agentKey(e.token?.id)
+      : model.sourceKind === "provider"
+        ? e.provider_id != null
+          ? `prov:${e.provider_id}`
+          : null
+        : e.tier
+          ? `tier:${e.tier}`
+          : null
+  return key !== null && model.sourceKeys.includes(key) ? key : null
+}
+
+/** The auto-router card. With per-pick events on, the calling tokens flow
+ * in and the bindings they resolve to flow out; with them off, the tier
+ * verdicts flow in. Link endpoints are `agent:<id>` or `tier:<t>`, then
+ * `bind:…` and `refused`. */
+export function routerCard(r: FlowRouter, o: CardSource): FlowCardModel {
   const ranked = r.members
     .flatMap((member) => member.bindings.map((b) => ({ b, member })))
     .sort((x, y) => rateFirst(x.b, y.b))
@@ -268,20 +348,25 @@ export function routerCard(r: FlowRouter, ringOn: boolean): FlowCardModel {
   const tierRates = TIERS.map((t) => r.tier_rates[t] ?? null)
   const routed = total(...tierRates)
   const refused = total(...REFUSED.map((name) => r.refused_rates[name] ?? null))
-  const sources: FlowNode[] = TIERS.map((t) => {
-    const members = r.tiers[t] ?? []
-    return {
-      key: `tier:${t}`,
-      label: t,
-      rateText: fmtPerMinute(r.tier_rates[t] ?? null),
-      rate: r.tier_rates[t] ?? null,
-      tone: members.length ? "ok" : "muted",
-      badges: [],
-      bar: null,
-      barTone: "muted",
-      detail: members.length ? members.join(", ") : "No models in this tier",
-    }
-  })
+  // The tokens the auto router resolved for; a direct call to a real model
+  // is not a resolution and is the dispatch card's business alone.
+  const tokens = o.ringOn ? agentNodes(o.agents?.routed) : []
+  const sources: FlowNode[] = o.ringOn
+    ? tokens.slice(0, SOURCE_TOP)
+    : TIERS.map((t): FlowNode => {
+        const members = r.tiers[t] ?? []
+        return {
+          key: `tier:${t}`,
+          label: t,
+          rateText: fmtPerMinute(r.tier_rates[t] ?? null),
+          rate: r.tier_rates[t] ?? null,
+          tone: members.length ? "ok" : "muted",
+          badges: [],
+          bar: null,
+          barTone: "muted",
+          detail: members.length ? members.join(", ") : "No models in this tier",
+        }
+      })
   const fallback: FlowNode = {
     key: "refused",
     label: "Refused before a pick",
@@ -309,15 +394,17 @@ export function routerCard(r: FlowRouter, ringOn: boolean): FlowCardModel {
     )
   }
   notes.push(
-    ringOn
-      ? "Binding rates come from the gateway's per-pick events."
-      : "Binding rates come from the gateway's 60 s route window.",
+    o.ringOn
+      ? "Calling tokens and binding rates come from the gateway's per-pick events."
+      : "Tier rates come from the gateway's counters and binding rates from its 60 s route window. Turn on Per-request events to see which token is calling.",
   )
   const shareOf = (rate: FlowRate) => (rate !== null && routed ? rate / routed : 0)
   const configured = TIERS.some((t) => (r.tiers[t] ?? []).length)
   return {
     title: "Auto-router resolution",
-    description: `Where each request to ${r.model ?? "janus-auto"} lands: the tier it was judged into, then the binding that serves it.`,
+    description: o.ringOn
+      ? `Where each request to ${r.model ?? "janus-auto"} lands: which token sent it, the tier it was judged into, then the binding that serves it.`
+      : `Where each request to ${r.model ?? "janus-auto"} lands: the tier it was judged into, then the binding that serves it.`,
     badges: [
       { label: r.enabled ? "on" : "off", tone: r.enabled ? "ok" : "muted" },
       ...(r.judge_backend ? [{ label: `judge: ${r.judge_backend}`, tone: "accent" as const }] : []),
@@ -336,10 +423,11 @@ export function routerCard(r: FlowRouter, ringOn: boolean): FlowCardModel {
             )} · flagship ${pct(shareOf(tierRates[2]) * 100, 100)}`,
           }
         : null,
-    sourceTitle: "Routed by tier",
-    sourceTotal: routed,
+    sourceKind: o.ringOn ? "agent" : "tier",
+    sourceTitle: o.ringOn ? "Calling tokens" : "Routed by tier",
+    sourceTotal: o.ringOn ? total(...tokens.map((t) => t.rate)) : routed,
     sources,
-    sourceMore: null,
+    sourceMore: o.ringOn ? moreOrIdle(tokens.length, "tokens") : null,
     sourceKeys: sources.map((s) => s.key),
     hub: { label: r.model ?? "janus-auto", sub: "auto router" },
     targetTitle: "Serving",
@@ -370,11 +458,16 @@ export function routerCard(r: FlowRouter, ringOn: boolean): FlowCardModel {
   }
 }
 
-/** The dispatch card: demand by provider flows in, the node that took each
- * job flows out. Link endpoints are `prov:<id>`, `node:<name>` and `local`. */
-export function fleetCard(f: FlowFleet, masterName: string): FlowCardModel {
+/** The dispatch card. With per-pick events on, the calling tokens flow in
+ * and the node that took each of their jobs flows out; with them off, the
+ * demand by provider flows in. Link endpoints are `agent:<id>` or
+ * `prov:<id>`, then `node:<name>` and `local`. */
+export function fleetCard(f: FlowFleet, masterName: string, o: CardSource): FlowCardModel {
   const workers = [...f.workers].sort(
     (a, b) => rateFirst(a, b) || a.node.localeCompare(b.node),
+  )
+  const providers = [...f.providers].sort(
+    (a, b) => rateFirst(a, b) || a.id.localeCompare(b.id),
   )
   const targets: FlowNode[] = workers.slice(0, TARGET_TOP).map((w) => {
     const ceiling = w.effective_capacity ?? w.capacity ?? null
@@ -391,6 +484,14 @@ export function fleetCard(f: FlowFleet, masterName: string): FlowCardModel {
       ceiling !== null ? `ceiling ${ceiling}` : "no ceiling",
       w.health_ewma_ms !== null ? `health ${Math.round(w.health_ewma_ms)} ms` : null,
       w.region ? `region ${w.region}` : null,
+      // Whose work this node is taking: the demand the left column stands
+      // in for when the calling tokens are not being recorded.
+      providers
+        .flatMap((p) => {
+          const rate = p.nodes[w.node]
+          return rate ? [`${p.name} ${fmtPerMinute(rate)}`] : []
+        })
+        .join(" · ") || null,
     ].filter((fact): fact is string => fact !== null)
     return {
       key: `node:${w.node}`,
@@ -412,22 +513,26 @@ export function fleetCard(f: FlowFleet, masterName: string): FlowCardModel {
       detail: facts.join(" · "),
     }
   })
-  const providers = [...f.providers].sort(
-    (a, b) => rateFirst(a, b) || a.id.localeCompare(b.id),
-  )
-  const sources: FlowNode[] = providers.slice(0, SOURCE_TOP).map((p) => ({
-    key: `prov:${p.id}`,
-    label: p.name,
-    rateText: fmtPerMinute(p.rate),
-    rate: p.rate,
-    tone: "ok",
-    badges: [],
-    bar: null,
-    barTone: "muted",
-    detail: Object.entries(p.nodes)
-      .map(([node, rate]) => `${shortNode(node)} ${fmtPerMinute(rate)}`)
-      .join(" · "),
-  }))
+  // Every pick goes through the dispatcher, so every calling token counts
+  // here — direct calls included.
+  const tokens = o.ringOn ? agentNodes(o.agents?.any) : []
+  const sources: FlowNode[] = o.ringOn
+    ? tokens.slice(0, SOURCE_TOP)
+    : providers.slice(0, SOURCE_TOP).map(
+        (p): FlowNode => ({
+          key: `prov:${p.id}`,
+          label: p.name,
+          rateText: fmtPerMinute(p.rate),
+          rate: p.rate,
+          tone: "ok",
+          badges: [],
+          bar: null,
+          barTone: "muted",
+          detail: Object.entries(p.nodes)
+            .map(([node, rate]) => `${shortNode(node)} ${fmtPerMinute(rate)}`)
+            .join(" · "),
+        }),
+      )
   const pooled = workers.length > 0
   const localReasons = Object.entries(f.local_rates)
     .filter(([, rate]) => rate)
@@ -450,6 +555,11 @@ export function fleetCard(f: FlowFleet, masterName: string): FlowCardModel {
   const notes: string[] = []
   if (!pooled) notes.push("No workers in the pool, so every request runs on the master.")
   if (pooled && f.local_rate && localReasons) notes.push(`Master-local: ${localReasons}`)
+  notes.push(
+    o.ringOn
+      ? "Calling-token rates come from the gateway's per-pick events."
+      : "Turn on Per-request events to see which token is calling, instead of demand by provider.",
+  )
   return {
     title: "Fleet dispatch",
     description: `Which node the master ${masterName} sends each job to, and when it keeps the job itself.`,
@@ -466,11 +576,17 @@ export function fleetCard(f: FlowFleet, masterName: string): FlowCardModel {
             label: `${inflight} / ${ceiling} in flight`,
           }
         : null,
-    sourceTitle: "Demand by provider",
-    sourceTotal: total(...providers.map((p) => p.rate)),
+    sourceKind: o.ringOn ? "agent" : "provider",
+    sourceTitle: o.ringOn ? "Calling tokens" : "Demand by provider",
+    sourceTotal: o.ringOn
+      ? total(...tokens.map((t) => t.rate))
+      : total(...providers.map((p) => p.rate)),
     sources,
-    sourceMore:
-      providers.length > SOURCE_TOP ? `+${providers.length - SOURCE_TOP} more providers` : null,
+    sourceMore: o.ringOn
+      ? moreOrIdle(tokens.length, "tokens")
+      : providers.length > SOURCE_TOP
+        ? `+${providers.length - SOURCE_TOP} more providers`
+        : null,
     sourceKeys: sources.map((s) => s.key),
     hub: { label: shortNode(masterName), sub: pooled ? "dispatcher" : "master" },
     targetTitle: "Workers",
@@ -558,7 +674,7 @@ export function routerPulses(
     const shown = model.targetKeys.includes(key)
     out.push({
       id: `${e.boot_id}:${e.idx}`,
-      source: e.tier ? `tier:${e.tier}` : null,
+      source: sourceOf(model, e),
       target: shown ? key : null,
       tone: shown ? (toneOf.get(key) ?? "ok") : "ok",
       at: (i * spreadMs) / events.length,
@@ -571,10 +687,6 @@ export function fleetPulses(model: FlowCardModel, events: FlowEvent[], spreadMs:
   if (!events.length) return []
   const toneOf = new Map(model.targets.map((t) => [t.key, t.tone]))
   return events.map((e, i) => {
-    const source =
-      e.provider_id !== null && model.sourceKeys.includes(`prov:${e.provider_id}`)
-        ? `prov:${e.provider_id}`
-        : null
     const nodeKey = e.node ? `node:${e.node}` : null
     const target =
       nodeKey && model.targetKeys.includes(nodeKey)
@@ -584,7 +696,7 @@ export function fleetPulses(model: FlowCardModel, events: FlowEvent[], spreadMs:
           : null
     return {
       id: `${e.boot_id}:${e.idx}`,
-      source,
+      source: sourceOf(model, e),
       target,
       tone: nodeKey ? (toneOf.get(nodeKey) ?? "ok") : (model.fallback?.tone ?? "warn"),
       at: (i * spreadMs) / events.length,
@@ -594,7 +706,14 @@ export function fleetPulses(model: FlowCardModel, events: FlowEvent[], spreadMs:
 
 // --- the picks list ---
 
-export type PickRow = { id: string; time: string; line: string; note: string | null }
+export type PickRow = {
+  id: string
+  time: string
+  line: string
+  note: string | null
+  /** The calling token's comment, for the row's tooltip. */
+  detail: string | null
+}
 
 function clock(ms: number): string {
   const d = new Date(ms)
@@ -602,7 +721,7 @@ function clock(ms: number): string {
   return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${p(d.getMilliseconds(), 3)}`
 }
 
-/** The newest picks as one line each: verdict → binding → node. */
+/** The newest picks as one line each: token → verdict → binding → node. */
 export function pickRows(snap: FlowSnapshot): PickRow[] {
   const providerName = new Map<string, string>()
   const memberName = new Map<string, string>()
@@ -626,10 +745,11 @@ export function pickRows(snap: FlowSnapshot): PickRow[] {
     return {
       id: `${e.boot_id}:${e.idx}`,
       time: clock(e.ts_ms),
-      line: `${origin} → ${provider}/${target} → ${
+      line: `${e.token?.label ?? "no token"} → ${origin} → ${provider}/${target} → ${
         e.node ? shortNode(e.node) : "master"
       }`,
       note: e.attempt > 1 ? `attempt ${e.attempt}` : null,
+      detail: e.token?.comment ?? null,
     }
   })
 }

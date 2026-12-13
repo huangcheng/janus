@@ -148,17 +148,31 @@ function ColumnHead({ title, rate }: { title: string; rate: FlowNode["rate"] }) 
   )
 }
 
-function SourceChip({ node }: { node: FlowNode }) {
+/** A source chip. `tall` gives every chip of the column the height of one
+ * that carries a comment, so the column keeps one rhythm. */
+function SourceChip({ node, tall }: { node: FlowNode; tall: boolean }) {
   return (
     <div
       data-flow-node={node.key}
       data-flow-side="source"
       title={node.detail ?? undefined}
-      className="flex h-8 w-full items-center gap-2 rounded-full border border-border/70 bg-card px-3"
+      className={cn(
+        "flex w-full items-center gap-2 rounded-full border border-border/70 bg-card px-3",
+        tall ? "min-h-12" : "min-h-8",
+      )}
     >
       <span className={cn("size-1.5 shrink-0 rounded-full", DOT[node.tone])} aria-hidden="true" />
-      <span className="min-w-0 truncate font-mono text-xs font-semibold">{node.label}</span>
-      <span className="ml-auto shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
+      {/* The label keeps its whole width; a token's comment goes under it,
+          where there is room for it to be read rather than a few cut
+          characters beside it. With the padding, one line is exactly
+          min-h-8 and two are exactly min-h-12. */}
+      <span className="flex min-w-0 flex-1 flex-col justify-center py-[7px] leading-4">
+        <span className="truncate font-mono text-xs font-semibold">{node.label}</span>
+        {node.sub && (
+          <span className="truncate text-[11px] text-muted-foreground">{node.sub}</span>
+        )}
+      </span>
+      <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
         {node.rateText}
       </span>
     </div>
@@ -223,6 +237,8 @@ function FlowCardImpl({
 }) {
   const body = useRef<HTMLDivElement>(null)
   const anchors = useAnchors(body, model)
+  // A chip with a comment is two lines tall; its neighbours match it.
+  const tall = model.sources.some((node) => node.sub)
 
   return (
     <Card className="w-full overflow-hidden">
@@ -258,7 +274,7 @@ function FlowCardImpl({
             <div className="order-2 flex flex-col gap-2 lg:order-1">
               <ColumnHead title={model.sourceTitle} rate={model.sourceTotal} />
               {model.sources.map((node) => (
-                <SourceChip key={node.key} node={node} />
+                <SourceChip key={node.key} node={node} tall={tall} />
               ))}
               {model.sourceMore && (
                 <p className="px-3 text-[11px] text-muted-foreground">{model.sourceMore}</p>

@@ -3,12 +3,12 @@
 %%% dashboard's Flow page (auto-router resolution + fleet node
 %%% selection).
 %%%
-%%% One event per upstream attempt: the request's tier verdict, the
-%%% binding the LB picked (model / provider / upstream model) and the
-%%% node the scheduler chose (`dispatched` to a worker, or `local` on
-%%% the master). `note/2` runs in the REQUEST process at the single
-%%% point where all three are known — the worker pick in
-%%% `janus_http_worker_client`.
+%%% One event per upstream attempt: the calling token (its key row id),
+%%% the request's tier verdict, the binding the LB picked (model /
+%%% provider / upstream model) and the node the scheduler chose
+%%% (`dispatched` to a worker, or `local` on the master). `note/2` runs
+%%% in the REQUEST process at the single point where all of them are
+%%% known — the worker pick in `janus_http_worker_client`.
 %%%
 %%% KNOB, DEFAULT OFF. Resolve order: settings row `flow_tail`
 %%% `{"enabled": bool}` (hot — janus_config distributes it) → boot env
@@ -180,6 +180,10 @@ code_change(_OldVsn, State, _Extra) ->
 event(Route, Pick) ->
     #{
         requested => pd_bin(janus_requested_model),
+        %% The calling token, as its key row id — set by
+        %% janus_http_auth for every authenticated request. Null for a
+        %% pick made without one.
+        key_id => id_bin(pd(janus_agent_key_id, undefined)),
         tier => pd_bin(janus_auto_tier),
         decided => zone(pd(janus_auto_decided, undefined)),
         attempt => pd_pos_int(janus_failover_attempt),

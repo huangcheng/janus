@@ -37,7 +37,9 @@ import {
  * Rates are per-minute averages over a rolling window that the dashboard
  * computes from the gateway's counters, so they exist on any gateway image.
  * With the per-pick ring on, the page polls faster and draws one pulse per
- * recorded pick.
+ * recorded pick, and the left side of each graph is the calling tokens;
+ * without it, nothing is recorded per request and the left side is what
+ * the counters can say: tiers, and demand by provider.
  */
 
 /** The page polls faster with the ring on: a pulse goes stale in seconds,
@@ -153,10 +155,16 @@ export function Flow() {
   const ringOn = !!snap?.ring
   const intervalMs = ringOn ? POLL_RING_ON_MS : POLL_RING_OFF_MS
   const windowSec = snap?.window_sec ?? 30
-  const router = useMemo(() => (snap?.router ? routerCard(snap.router, ringOn) : null), [snap, ringOn])
+  const router = useMemo(
+    () => (snap?.router ? routerCard(snap.router, { ringOn, agents: snap.agents }) : null),
+    [snap, ringOn],
+  )
   const fleet = useMemo(
-    () => (snap?.fleet && snap.master ? fleetCard(snap.fleet, snap.master.name) : null),
-    [snap],
+    () =>
+      snap?.fleet && snap.master
+        ? fleetCard(snap.fleet, snap.master.name, { ringOn, agents: snap.agents })
+        : null,
+    [snap, ringOn],
   )
   const showPulses = live && !fresh.capped
   const routerPulseList = useMemo(
@@ -192,7 +200,7 @@ export function Flow() {
   return (
     <Layout
       title="Flow"
-      description="Where requests go as they happen: how the auto router resolves its model, and which node the master picks for each job."
+      description="Where requests go as they happen: which token is calling, how the auto router resolves its model, and which node the master picks for each job."
       actions={
         <Button size="sm" variant="outline" onClick={toggleLive} aria-pressed={!live}>
           {live ? <Pause /> : <Play />}
@@ -261,8 +269,11 @@ export function Flow() {
               <CardHeader>
                 <CardTitle>Per-request events</CardTitle>
                 <CardDescription>
-                  Off by default. On, the gateway records each pick it makes so the graphs can draw
-                  it and list it below. The graphs work without it, from averaged counters.
+                  Off by default. On, the gateway records each pick it makes — which token sent
+                  it, the tier, the binding, the node — so the graphs can draw it, name the
+                  calling tokens on their left side, and list it below. A token appears by its
+                  public prefix and comment only, never the key. The graphs work without it, from
+                  averaged counters.
                 </CardDescription>
               </CardHeader>
               <CardContent>
@@ -299,8 +310,9 @@ export function Flow() {
                 <CardHeader className="border-b">
                   <CardTitle>Recent picks</CardTitle>
                   <CardDescription>
-                    The newest picks the gateway recorded, newest first. Each line is tier, then
-                    binding, then the node that took the job.
+                    The newest picks the gateway recorded, newest first. Each line is the calling
+                    token (by its public prefix), then tier, then binding, then the node that took
+                    the job.
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="pt-4">
@@ -309,7 +321,11 @@ export function Flow() {
                   ) : (
                     <ol className="flex max-h-80 flex-col gap-1 overflow-y-auto font-mono text-xs">
                       {rows.map((row) => (
-                        <li key={row.id} className="flex items-baseline gap-3">
+                        <li
+                          key={row.id}
+                          title={row.detail ?? undefined}
+                          className="flex items-baseline gap-3"
+                        >
                           <span className="shrink-0 text-muted-foreground tabular-nums">
                             {row.time}
                           </span>

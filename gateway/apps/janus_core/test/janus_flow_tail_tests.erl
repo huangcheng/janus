@@ -94,6 +94,7 @@ settings_row_wins_over_env() ->
 event_shape() ->
     persistent_term:put(?PT_CFG, #{<<"enabled">> => true}),
     %% An auto-routed second attempt, dispatched to a worker.
+    put(janus_agent_key_id, 42),
     put(janus_requested_model, <<"janus-auto">>),
     put(janus_auto_tier, fast),
     put(janus_auto_decided, cache),
@@ -106,7 +107,9 @@ event_shape() ->
     ok = janus_flow_tail:note(
         #{model_id => 7, provider_id => 3, upstream_model_id => <<"upstream-1">>}, empty
     ),
-    %% A direct call to an unbound listing: no tier, no model row.
+    %% A direct call to an unbound listing: no tier, no model row, and a
+    %% pick with no calling token behind it.
+    erase(janus_agent_key_id),
     erase(janus_auto_tier),
     erase(janus_auto_decided),
     ok = janus_flow_tail:note(
@@ -119,6 +122,7 @@ event_shape() ->
     ?assertEqual(
         #{
             requested => <<"janus-auto">>,
+            key_id => <<"42">>,
             tier => <<"fast">>,
             decided => <<"cache">>,
             attempt => 2,
@@ -135,6 +139,8 @@ event_shape() ->
     ?assertEqual(local, maps:get(outcome, B)),
     ?assertEqual(null, maps:get(node, B)),
     ?assertEqual(null, maps:get(tier, C)),
+    ?assertEqual(null, maps:get(key_id, C)),
+    ?assertEqual(<<"42">>, maps:get(key_id, B)),
     ?assertEqual(null, maps:get(decided, C)),
     ?assertEqual(null, maps:get(model_id, C)),
     ?assertEqual(<<"listing-x">>, maps:get(upstream, C)),

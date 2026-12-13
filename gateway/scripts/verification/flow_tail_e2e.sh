@@ -272,6 +272,10 @@ check "with no workers every pick is a local execution" "$OUT/flow.json" \
 expr="all(isinstance(e['model_id'], str) and isinstance(e['provider_id'], str)"
 expr+=" and isinstance(e['ts_ms'], int) and len(e['boot_id']) == 36 for e in d['events'])"
 check "a pick carries ids and names as text, and its ring identity" "$OUT/flow.json" "$expr"
+# The seeded agent key is the catalog's only key, so its row id is 1: the
+# token is named by its id, never by the key that was sent.
+check "every pick names the calling token by its key id" "$OUT/flow.json" \
+  "all(e['key_id'] == '1' for e in d['events'])"
 # What the provider received is the ground truth for a pick's `upstream`.
 python3 - "$MOCK_REQS" <<'PY' && ok "the picks named exactly what the provider received" || bad "the picks named what the provider received"
 import json, sys

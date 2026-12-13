@@ -8,7 +8,8 @@ node:
   * the drain cursor — `(boot_id, after_idx)`, the same contract as the
     ops-events puller (`reset` on a gateway restart, `gap` when the ring
     overflowed past the cursor);
-  * binding buckets — attempts per binding, one table per event second;
+  * binding buckets — attempts per binding and per calling token, one
+    table per event second;
   * counter samples — the cumulative counters every snapshot carries (tier
     verdicts, per-worker and per-provider dispatch, local-fallback
     reasons), so rates exist while the ring is off and on gateway images
@@ -74,6 +75,7 @@ def fold(
     events: list[Any],
     ref_ms: int | None,
     virtual: str | None,
+    agents: dict[int, dict[tuple, int]] | None = None,
 ) -> list[dict[str, Any]]:
     """Add a drained page to the binding buckets.
 
@@ -81,6 +83,11 @@ def fold(
     direct call to a real model is not (the usage page's by_resolution
     rule). Returns the events young enough to enter a window, oldest first;
     those feed the recent list whatever they requested.
+
+    `agents`, when given, is a second family of buckets keyed by the
+    calling token, `(scope, key id)`: "any" counts every pick, "routed"
+    only the resolutions. The fleet serves every pick; the auto router
+    only resolves.
     """
     kept: list[dict[str, Any]] = []
     for ev in events:
@@ -92,11 +99,19 @@ def fold(
         if ref_ms is not None and not ref_ms - STALE_MS <= ts <= ref_ms + SKEW_MS:
             continue
         kept.append(ev)
+        if agents is not None:
+            any_key = ("any", ev.get("key_id"))
+            table = agents.setdefault(ts // 1000, {})
+            table[any_key] = table.get(any_key, 0) + 1
         if virtual is None or ev.get("requested") != virtual:
             continue
         key = (ev.get("model_id"), ev.get("provider_id"), ev.get("upstream"))
         table = buckets.setdefault(ts // 1000, {})
         table[key] = table.get(key, 0) + 1
+        if agents is not None:
+            routed_key = ("routed", ev.get("key_id"))
+            table = agents[ts // 1000]
+            table[routed_key] = table.get(routed_key, 0) + 1
     return kept
 
 
@@ -188,6 +203,8 @@ class _Master:
     partial_until_ms: float = 0.0
     gaps: int = 0
     buckets: dict[int, dict[tuple, int]] = field(default_factory=dict)
+    # Per calling token, `(scope, key id)` — see fold().
+    agents: dict[int, dict[tuple, int]] = field(default_factory=dict)
     recent: deque = field(default_factory=lambda: deque(maxlen=RECENT_MAX))
     samples: deque = field(default_factory=lambda: deque(maxlen=SAMPLES_MAX))
     started_at: int | None = None
@@ -244,7 +261,7 @@ async def _drain(
         last = _int(events[-1].get("idx")) if events and isinstance(events[-1], dict) else None
         if last is not None:
             st.after_idx = max(st.after_idx, last)
-        kept = fold(st.buckets, events, ref_ms, virtual)
+        kept = fold(st.buckets, events, ref_ms, virtual, st.agents)
         if kept:
             st.recent.extend(kept)
             oldest = min(ev["ts_ms"] for ev in kept)
@@ -297,10 +314,14 @@ async def sample(
             )
             if ref_ms is not None:
                 trim(st.buckets, ref_ms)
+                trim(st.agents, ref_ms)
         # Binding buckets live on the gateway clock; without it there is no
         # window to sum, so the caller falls back to /stats/health.
         bindings, covered = (
             binding_rates(st.buckets, ref_ms, st.cover_from_ms) if ref_ms is not None else ({}, 0.0)
+        )
+        agent_rates = (
+            binding_rates(st.agents, ref_ms, st.cover_from_ms)[0] if ref_ms is not None else {}
         )
         return {
             "ring": ring,
@@ -309,6 +330,7 @@ async def sample(
             "counters": rates,
             "ready": ready,
             "bindings": bindings,
+            "agents": agent_rates,
             "covered_sec": covered,
             "partial": now_ms < st.partial_until_ms,
             "gaps": st.gaps,

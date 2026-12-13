@@ -7,8 +7,9 @@ PUT /api/flow/settings   {"enabled": bool} — settings row + generation bump
 Every rate is per minute over the last flow_tail.WINDOW_SEC seconds and is
 None until that window is covered enough to trust. The graphs read the
 cumulative counters the gateway already exposes, so they work on any image;
-with the knob on, the per-pick ring adds binding rates on the same window
-and the newest events behind them.
+with the knob on, the per-pick ring adds binding rates on the same window,
+the calling token behind each pick (named by its public prefix, never by
+the key) and the newest events behind them.
 """
 
 import asyncio
@@ -321,6 +322,53 @@ async def _catalog() -> tuple[dict[str, dict], dict[int, list[dict]], dict[str, 
     return models, routes, providers
 
 
+async def _key_labels() -> dict[int, dict[str, Any]]:
+    """The agent keys by row id, as the Flow page may name one: its public
+    prefix and its comment. Nothing that could authenticate a request is
+    read for this page."""
+    rows = await database.fetch("SELECT id, prefix, comment FROM api_keys ORDER BY id")
+    return {int(r["id"]): {"label": f"{r['prefix']}…", "comment": r["comment"]} for r in rows}
+
+
+def _token(key_id: Any, labels: dict[int, dict[str, Any]]) -> dict[str, Any]:
+    """How the page names a pick's calling token: its public prefix and its
+    comment — the key itself is neither read nor returned.
+
+    A pick the gateway recorded without a token says so (an image that
+    predates the field). One whose key was deleted since is named by its id
+    rather than dropped, so the card's totals still add up.
+    """
+    if key_id is None:
+        return {"id": None, "label": "No token", "comment": None}
+    text = str(key_id)
+    try:
+        known = labels.get(int(key_id))
+    except (TypeError, ValueError):
+        known = None
+    if known is None:
+        return {"id": text, "label": f"deleted key #{text}", "comment": None}
+    return {"id": text, "label": known["label"], "comment": known["comment"]}
+
+
+def _agents_view(
+    sample: dict[str, Any], labels: dict[int, dict[str, Any]]
+) -> dict[str, list[dict[str, Any]]]:
+    """The calling tokens of the window, busiest first, one list per graph:
+    `any` is every pick (the fleet serves them all), `routed` only what the
+    auto router resolved. Both are empty while the ring is off — nothing is
+    recorded then, and the page shows tiers and providers instead."""
+    out: dict[str, list[dict[str, Any]]] = {}
+    for scope in ("any", "routed"):
+        rows = [
+            {**_token(key_id, labels), "rate": rate}
+            for (name, key_id), rate in sample["agents"].items()
+            if name == scope
+        ]
+        rows.sort(key=lambda row: (-(row["rate"] or 0.0), row["label"]))
+        out[scope] = rows
+    return out
+
+
 async def _stored_enabled() -> bool | None:
     """The settings row's value — None when no row is stored (the gateway
     then resolves its boot env, or off)."""
@@ -397,11 +445,12 @@ async def flow_snapshot(user: dict = Depends(require_auth)):
         return {"available": False, "reason": "no_healthy_master", "stored_enabled": stored}
     row, token = picked
     node_id = int(row["id"])
-    stats, sched, health, catalog = await asyncio.gather(
+    stats, sched, health, catalog, labels = await asyncio.gather(
         nodes.poll_node(node_id, row["stats_host"], row["stats_port"], token),
         nodes.poll_sched(row["stats_host"], row["stats_port"], token),
         _health(node_id, row, token),
         _catalog(),
+        _key_labels(),
     )
     if stats.get("status") != "healthy" or not isinstance(stats.get("auto"), dict):
         return {
@@ -438,7 +487,10 @@ async def flow_snapshot(user: dict = Depends(require_auth)):
         "sched_error": None if sched.get("ok") else sched.get("error"),
         "router": _router_view(stats["auto"], rates, sample, catalog, health),
         "fleet": _fleet_view(sched_body, rates, catalog[2]),
-        "recent": list(reversed(sample["recent"])),
+        "agents": _agents_view(sample, labels),
+        "recent": [
+            {**ev, "token": _token(ev.get("key_id"), labels)} for ev in reversed(sample["recent"])
+        ],
     }
 
 

@@ -68,6 +68,12 @@ ROUTE_ROWS = [
     },
 ]
 PROVIDER_ROWS = [{"id": 3, "name": "prov-a"}, {"id": 5, "name": "prov-b"}]
+# What /api/flow reads of a key: the public prefix and the comment. The
+# hash and the encrypted secret stay in their columns.
+KEY_ROWS = [
+    {"id": 3, "prefix": "sk-Qw4xZ", "comment": "claude-code"},
+    {"id": 5, "prefix": "sk-Jk3Qa", "comment": None},
+]
 
 
 def _stats() -> dict:
@@ -152,6 +158,39 @@ def _health() -> dict:
     }
 
 
+def _pick(idx: int, key_id: str | None, requested: str = "janus-auto") -> dict:
+    """A ring event as the gateway emits it: the calling token by key row
+    id, stamped on the gateway clock (_stats: 1_060 s). The first pick is
+    20 s old, so the window is covered enough to quote a rate."""
+    return {
+        "boot_id": "boot-1",
+        "idx": idx,
+        "ts_ms": 1_060_000 - 20_000 + (idx - 1) * 1_000,
+        "requested": requested,
+        "key_id": key_id,
+        "tier": "fast" if requested == "janus-auto" else None,
+        "decided": "cache",
+        "attempt": 1,
+        "model_id": "7",
+        "provider_id": "3",
+        "upstream": "upstream-a",
+        "outcome": "dispatched",
+        "node": "janus@w1",
+    }
+
+
+def _ring_page(events: list[dict]) -> dict:
+    return {
+        "boot_id": "boot-1",
+        "events": events,
+        "oldest_idx": 1,
+        "next_idx": len(events) + 1,
+        "overflow_count": 0,
+        "reset": True,
+        "gap": False,
+    }
+
+
 class _World:
     """Stands in for the database and the gateway, and remembers what was
     asked of them."""
@@ -163,6 +202,9 @@ class _World:
         self.stats: dict[str, Any] | None = _stats()
         self.sched: dict[str, Any] = {"ok": True, "workers": [], "fleet": {}, "body": _sched()}
         self.paths: list[str] = []
+        # None: the ring is off and /stats/flow is not to be read.
+        self.ring: list[dict] | None = None
+        self.ring_queries: list[str] = []
         self.stored: str | None = None
         self.tx_row: str | None = None
         self.executed: list[tuple[str, tuple]] = []
@@ -178,6 +220,9 @@ class _World:
             return ROUTE_ROWS
         if "FROM providers" in sql:
             return PROVIDER_ROWS
+        if "FROM api_keys" in sql:
+            assert "prefix, comment" in sql and "key_hash" not in sql, sql
+            return KEY_ROWS
         raise AssertionError(f"unexpected query: {sql}")
 
     async def fetchrow(self, sql: str, *args: Any) -> dict | None:
@@ -200,8 +245,13 @@ class _World:
         return self.sched
 
     async def poll_path(self, host: str, port: int, path: str, token: str | None = None) -> dict:
+        if path.startswith("/stats/flow?"):
+            self.ring_queries.append(path)
+            assert self.ring, f"the ring is off, yet {path} was read"
+            page = self.ring.pop(0) if len(self.ring) > 1 else self.ring[0]
+            return {"ok": True, "body": page}
         self.paths.append(path)
-        assert path == "/stats/health", f"the ring is off, yet {path} was read"
+        assert path == "/stats/health", f"unexpected read: {path}"
         return {"ok": True, "body": _health()}
 
     def transaction(self) -> Any:
@@ -288,6 +338,53 @@ async def test_the_snapshot_joins_health_gateway_and_catalog(world: _World):
     ]
     assert set(fleet["local_rates"]) == {"capacity", "empty_pool"}
     assert snap["recent"] == []
+    # Nothing is recorded per pick while the knob is off.
+    assert snap["agents"] == {"any": [], "routed": []}
+    assert world.ring_queries == []
+
+
+@pytest.mark.asyncio
+async def test_with_the_ring_on_the_calling_tokens_are_named_never_the_key(world: _World):
+    world.stats = {**_stats(), "flow": {"enabled": True, "capacity": 4000, "next_idx": 6}}
+    # Two resolutions from key 3, one direct call from key 5, one resolution
+    # from a key that no longer exists, one pick with no token recorded.
+    world.ring = [
+        _ring_page(
+            [
+                _pick(1, "3"),
+                _pick(2, "3"),
+                _pick(3, "5", requested="model-c"),
+                _pick(4, "77"),
+                _pick(5, None),
+            ]
+        )
+    ]
+    snap = await flow.flow_snapshot(user={})
+
+    assert snap["available"] is True and snap["ring"]["boot_id"] == "boot-1"
+    # The oldest pick is 20 s old: two picks in 20 s is 6 a minute.
+    agents = snap["agents"]
+    assert [(a["id"], a["label"], a["comment"], a["rate"]) for a in agents["any"]] == [
+        ("3", "sk-Qw4xZ…", "claude-code", pytest.approx(6.0)),
+        (None, "No token", None, pytest.approx(3.0)),
+        ("77", "deleted key #77", None, pytest.approx(3.0)),
+        ("5", "sk-Jk3Qa…", None, pytest.approx(3.0)),
+    ]
+    # The auto router resolved everything but the direct call.
+    assert [a["id"] for a in agents["routed"]] == ["3", None, "77"]
+    # Every recorded pick names its token too, newest first.
+    assert [e["token"]["label"] for e in snap["recent"]] == [
+        "No token",
+        "deleted key #77",
+        "sk-Jk3Qa…",
+        "sk-Qw4xZ…",
+        "sk-Qw4xZ…",
+    ]
+    assert snap["recent"][2]["token"] == {"id": "5", "label": "sk-Jk3Qa…", "comment": None}
+    # What names a token is all that leaves: nothing in the snapshot is a
+    # credential or could be checked against one.
+    dumped = json.dumps(snap)
+    assert "key_hash" not in dumped and "ciphertext" not in dumped and "secret" not in dumped
 
 
 @pytest.mark.asyncio

@@ -208,6 +208,42 @@ def test_seconds_before_the_window_are_not_counted():
     assert rates == {KEY: pytest.approx(4.0)}
 
 
+# --- per calling token ----------------------------------------------------
+
+
+def test_every_pick_is_counted_for_its_token_and_a_resolution_twice():
+    buckets: dict = {}
+    agents: dict = {}
+    kept = flow_tail.fold(
+        buckets,
+        [
+            _event(1, NOW_MS - 3000, key_id="3"),
+            _event(2, NOW_MS - 2000, key_id="3"),
+            _event(3, NOW_MS - 1000, key_id="5", requested="gpt-5", tier=None, decided=None),
+            _event(4, NOW_MS - 500),  # an image that predates the field
+            _event(5, 1, key_id="3"),  # too old for a window
+        ],
+        NOW_MS,
+        "janus-auto",
+        agents,
+    )
+    assert [ev["idx"] for ev in kept] == [1, 2, 3, 4]
+    counts: dict = {}
+    for table in agents.values():
+        for key, n in table.items():
+            counts[key] = counts.get(key, 0) + n
+    # "any" is every pick the fleet served, the key named by its row id;
+    # "routed" is the auto router's resolutions only. A pick without a
+    # token is counted under None, so it is never lost from a total.
+    assert counts == {
+        ("any", "3"): 2,
+        ("routed", "3"): 2,
+        ("any", "5"): 1,
+        ("any", None): 1,
+        ("routed", None): 1,
+    }
+
+
 # --- flattening the gateway's counters -----------------------------------
 
 
@@ -431,6 +467,30 @@ async def test_a_404_with_the_knob_on_reads_as_off(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_a_pick_is_rated_per_calling_token(monkeypatch):
+    live = [
+        _event(1, NOW_MS - 20_000, key_id="3"),
+        _event(2, NOW_MS - 10_000, key_id="3"),
+        _event(3, NOW_MS - 1_000, key_id="5", requested="gpt-5", tier=None, decided=None),
+    ]
+    ring = _Ring([_page(live, next_idx=4)])
+    monkeypatch.setattr(flow_tail.nodes, "poll_path", ring)
+    flow_tail.forget_node(13)
+    try:
+        out = await _sample(13, ring)
+        # 20 s covered. Key 3 resolved twice; key 5 called a model directly,
+        # which the fleet served and the auto router never saw.
+        assert out["agents"] == {
+            ("any", "3"): pytest.approx(6.0),
+            ("routed", "3"): pytest.approx(6.0),
+            ("any", "5"): pytest.approx(3.0),
+        }
+        assert out["bindings"] == {KEY: pytest.approx(6.0)}
+    finally:
+        flow_tail.forget_node(13)
+
+
+@pytest.mark.asyncio
 async def test_a_restart_clears_the_counter_samples(monkeypatch):
     ring = _Ring([_page([])])
     monkeypatch.setattr(flow_tail.nodes, "poll_path", ring)
@@ -445,3 +505,15 @@ async def test_a_restart_clears_the_counter_samples(monkeypatch):
         assert out["counters"] == {"n": None} and out["ready"] is False
     finally:
         flow_tail.forget_node(12)
+
+
+@pytest.mark.asyncio
+async def test_the_ring_off_yields_no_tokens(monkeypatch):
+    ring = _Ring([None])
+    monkeypatch.setattr(flow_tail.nodes, "poll_path", ring)
+    flow_tail.forget_node(14)
+    try:
+        out = await _sample(14, ring, stats=_stats())
+        assert out["agents"] == {}
+    finally:
+        flow_tail.forget_node(14)

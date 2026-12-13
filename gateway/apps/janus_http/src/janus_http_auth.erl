@@ -50,11 +50,18 @@ x_api_key(Req) ->
     end.
 
 verify_token(Token, Req) ->
+    %% One request, one token: a request that fails here must not carry
+    %% the previous one's key into whatever it records about itself.
+    erase(janus_agent_key_id),
     Prefix = janus_api_keys:prefix(Token),
     case first_matching_key(Token, janus_catalog:lookup_api_keys(Prefix)) of
         {ok, #{enabled := false}} ->
             {error, unauthorized(Req, <<"api key disabled">>)};
         {ok, Meta} ->
+            %% The key's row id, for what the request records about itself
+            %% (the flow ring names the calling token by it). The key
+            %% itself never leaves this function.
+            put(janus_agent_key_id, maps:get(id, Meta, undefined)),
             {ok, Meta, Req};
         error ->
             {error, unauthorized(Req, <<"invalid api key">>)}
