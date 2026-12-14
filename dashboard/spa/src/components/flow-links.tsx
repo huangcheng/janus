@@ -10,8 +10,8 @@ export type FlowLinksProps = {
 }
 
 /**
- * Where a link attaches, in the card body's own pixel space. `hub:left` and
- * `hub:right` are the two edges of the hub box.
+ * Where a link attaches, in the card body's own pixel space. `hub:right`
+ * is the outgoing edge of the hub box.
  */
 export type Anchor = { x: number; y: number }
 
@@ -64,19 +64,12 @@ type Endpoints = { from: string; to: string }
 
 function pathFor(link: Endpoints, anchors: Record<string, Anchor>): string | null {
   const a = link.from === "hub" ? anchors["hub:right"] : anchors[link.from]
-  const b = link.to === "hub" ? anchors["hub:left"] : anchors[link.to]
+  const b = anchors[link.to]
   return a && b ? linkPath(a, b) : null
 }
 
-/** Which links a pulse travels, in order. A null endpoint is not on screen. */
+/** Which links a pulse travels. Graphs are hub → target only. */
 function legsOf(pulse: Pulse): Endpoints[] {
-  if (pulse.source && pulse.target) {
-    return [
-      { from: pulse.source, to: "hub" },
-      { from: "hub", to: pulse.target },
-    ]
-  }
-  if (pulse.source) return [{ from: pulse.source, to: "hub" }]
   if (pulse.target) return [{ from: "hub", to: pulse.target }]
   return []
 }
@@ -135,13 +128,13 @@ function PulseDash({
 
 /**
  * The link layer of a flow card: one curve per link, drawn between points
- * the card measured from its own chips and hub.
+ * the card measured from its own hub and destination rows.
  *
  * What moves here is measured, never decorative. A link's dashes travel
  * only while its rate is above zero, and their speed and weight are that
  * rate relative to the busiest link on the card; an idle link is a still
  * line. With the gateway's per-pick ring on, each recorded pick is one
- * short dash travelling source → hub → target.
+ * short dash travelling hub → target.
  */
 export function FlowLinks({ links, anchors, pulses, paused }: FlowLinksProps) {
   const reduced = useReducedMotion()

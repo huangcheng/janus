@@ -5,6 +5,7 @@ import { toast } from "sonner"
 import { api } from "../api"
 import { EmptyState, ErrorFlash, Layout } from "../components"
 import { FlowCard } from "../components/flow-card"
+import { Alert } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
@@ -17,6 +18,15 @@ import {
 import { Checkbox } from "@/components/ui/checkbox"
 import { Field, FieldDescription, FieldLabel } from "@/components/ui/field"
 import { Skeleton } from "@/components/ui/skeleton"
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table"
+import { cn } from "@/lib/utils"
 import {
   PULSE_CAP,
   fleetCard,
@@ -31,15 +41,14 @@ import {
 } from "@/lib/flow-model"
 
 /**
- * Flow page: two live graphs of where requests go — how the auto router
- * resolves its model (tier → binding), and which node the master picks.
+ * Flow page: two live graphs of where requests go — which binding the
+ * auto router serves, and which node the master picks.
  *
  * Rates are per-minute averages over a rolling window that the dashboard
- * computes from the gateway's counters, so they exist on any gateway image.
- * With the per-pick ring on, the page polls faster and draws one pulse per
- * recorded pick, and the left side of each graph is the calling tokens;
- * without it, nothing is recorded per request and the left side is what
- * the counters can say: tiers, and demand by provider.
+ * computes from the gateway's counters / route health, so they exist on
+ * any gateway image. With the per-pick ring on, the page polls faster,
+ * draws one pulse per recorded pick (hub → destination), and lists
+ * calling tokens in Recent picks — not as a third graph column.
  */
 
 /** The page polls faster with the ring on: a pulse goes stale in seconds,
@@ -156,13 +165,13 @@ export function Flow() {
   const intervalMs = ringOn ? POLL_RING_ON_MS : POLL_RING_OFF_MS
   const windowSec = snap?.window_sec ?? 30
   const router = useMemo(
-    () => (snap?.router ? routerCard(snap.router, { ringOn, agents: snap.agents }) : null),
+    () => (snap?.router ? routerCard(snap.router, { ringOn }) : null),
     [snap, ringOn],
   )
   const fleet = useMemo(
     () =>
       snap?.fleet && snap.master
-        ? fleetCard(snap.fleet, snap.master.name, { ringOn, agents: snap.agents })
+        ? fleetCard(snap.fleet, snap.master.name, { ringOn })
         : null,
     [snap, ringOn],
   )
@@ -200,7 +209,7 @@ export function Flow() {
   return (
     <Layout
       title="Flow"
-      description="Where requests go as they happen: which token is calling, how the auto router resolves its model, and which node the master picks for each job."
+      description="Where requests go as they happen: which binding and which node take each job. Turn on Per-request events to list the calling token in Recent picks."
       actions={
         <Button size="sm" variant="outline" onClick={toggleLive} aria-pressed={!live}>
           {live ? <Pause /> : <Play />}
@@ -234,20 +243,34 @@ export function Flow() {
         )}
         {snap && snap.available && (
           <>
-            <p role="status" className="text-xs leading-relaxed text-muted-foreground">
-              {live
-                ? `Rates are per minute over the last ${windowSec} s, refreshed every ${
-                    intervalMs / 1000
-                  } s`
-                : `Paused. Rates were per minute over the last ${windowSec} s`}
-              {snap.master ? `, read from ${snap.master.name}` : ""}
-              {updatedAt ? `, updated ${clock(updatedAt)}.` : "."}
-              {!live && " Press Resume to continue."}
-            </p>
+            <div
+              role="status"
+              className="flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg border border-border/70 bg-card/60 px-3 py-2 text-xs text-muted-foreground"
+            >
+              <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+                <span
+                  className={cn(
+                    "size-1.5 rounded-full",
+                    live ? "bg-success" : "bg-muted-foreground/50",
+                  )}
+                  aria-hidden="true"
+                />
+                {live ? "Live" : "Paused"}
+              </span>
+              <span className="text-border" aria-hidden="true">
+                ·
+              </span>
+              <span>
+                {fmtPerMinuteWindow(windowSec)} · every {intervalMs / 1000}s
+                {snap.master ? ` · ${snap.master.name}` : ""}
+                {updatedAt ? ` · ${clock(updatedAt)}` : ""}
+              </span>
+              {!live && <span className="text-foreground/80">Press Resume to continue.</span>}
+            </div>
             {notices.length > 0 && (
-              <p role="status" className="text-xs leading-relaxed text-warning">
-                {notices.join(" ")}
-              </p>
+              <Alert tone="warning" title="Partial view">
+                <p className="text-xs leading-relaxed">{notices.join(" ")}</p>
+              </Alert>
             )}
             {router && (
               <FlowCard
@@ -266,14 +289,12 @@ export function Flow() {
               />
             )}
             <Card>
-              <CardHeader>
+              <CardHeader className="border-b">
                 <CardTitle>Per-request events</CardTitle>
                 <CardDescription>
-                  Off by default. On, the gateway records each pick it makes — which token sent
-                  it, the tier, the binding, the node — so the graphs can draw it, name the
-                  calling tokens on their left side, and list it below. A token appears by its
-                  public prefix and comment only, never the key. The graphs work without it, from
-                  averaged counters.
+                  Off by default. On, each pick records the calling token, tier, binding, and
+                  node — the graphs pulse per pick and Recent picks lists who called.
+                  Tokens show by public prefix and comment only, never the key.
                 </CardDescription>
               </CardHeader>
               <CardContent>
@@ -292,12 +313,10 @@ export function Flow() {
                       </FieldLabel>
                       <FieldDescription>
                         {knobWaiting
-                          ? "Waiting for the gateway to pick the setting up (it re-reads its settings every 2 s)."
+                          ? "Waiting for the gateway to pick the setting up (it re-reads settings every 2 s)."
                           : ringOn
-                            ? `Recording. The gateway holds its last ${
-                                snap.ring?.capacity ?? 4000
-                              } picks.`
-                            : "Not recording. The gateway applies the change without a restart."}
+                            ? `Recording the last ${snap.ring?.capacity ?? 4000} picks.`
+                            : "Not recording. Applies without a restart."}
                       </FieldDescription>
                     </div>
                     {knobBusy && <LoaderCircle className="size-4 animate-spin text-muted-foreground" />}
@@ -308,36 +327,66 @@ export function Flow() {
             {ringOn && (
               <Card>
                 <CardHeader className="border-b">
-                  <CardTitle>Recent picks</CardTitle>
+                  <div className="flex flex-wrap items-baseline justify-between gap-2">
+                    <CardTitle>Recent picks</CardTitle>
+                    <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                      {rows.length} shown
+                    </span>
+                  </div>
                   <CardDescription>
-                    The newest picks the gateway recorded, newest first. Each line is the calling
-                    token (by its public prefix), then tier, then binding, then the node that took
-                    the job.
+                    Newest first: calling token, verdict or direct, binding, then the node that
+                    took the job.
                   </CardDescription>
                 </CardHeader>
-                <CardContent className="pt-4">
+                <CardContent className="px-0 pt-0">
                   {rows.length === 0 ? (
-                    <p className="text-sm text-muted-foreground">No picks recorded yet.</p>
+                    <p className="px-4 py-6 text-sm text-muted-foreground">No picks recorded yet.</p>
                   ) : (
-                    <ol className="flex max-h-80 flex-col gap-1 overflow-y-auto font-mono text-xs">
-                      {rows.map((row) => (
-                        <li
-                          key={row.id}
-                          title={row.detail ?? undefined}
-                          className="flex items-baseline gap-3"
-                        >
-                          <span className="shrink-0 text-muted-foreground tabular-nums">
-                            {row.time}
-                          </span>
-                          <span className="min-w-0 flex-1 truncate">{row.line}</span>
-                          {row.note && (
-                            <Badge variant="warning" className="font-normal">
-                              {row.note}
-                            </Badge>
-                          )}
-                        </li>
-                      ))}
-                    </ol>
+                    <div className="max-h-80 overflow-y-auto">
+                      <Table flush className="table-fixed">
+                        <TableHeader>
+                          <TableRow>
+                            <TableHead className="w-[7.5rem]">Time</TableHead>
+                            <TableHead className="w-[7rem]">Token</TableHead>
+                            <TableHead className="w-[5.5rem]">Origin</TableHead>
+                            <TableHead>Binding</TableHead>
+                            <TableHead className="w-[7rem]">Node</TableHead>
+                            <TableHead className="w-[5.5rem]" />
+                          </TableRow>
+                        </TableHeader>
+                        <TableBody>
+                          {rows.map((row) => (
+                            <TableRow key={row.id} title={row.detail ?? undefined}>
+                              <TableCell className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                                {row.time}
+                              </TableCell>
+                              <TableCell className="max-w-0 truncate font-mono text-xs" title={row.token}>
+                                {row.token}
+                              </TableCell>
+                              <TableCell className="font-mono text-xs text-muted-foreground">
+                                {row.origin}
+                              </TableCell>
+                              <TableCell
+                                className="max-w-0 truncate font-mono text-xs"
+                                title={row.binding}
+                              >
+                                {row.binding}
+                              </TableCell>
+                              <TableCell className="max-w-0 truncate font-mono text-xs" title={row.node}>
+                                {row.node}
+                              </TableCell>
+                              <TableCell>
+                                {row.note && (
+                                  <Badge variant="warning" className="font-normal">
+                                    {row.note}
+                                  </Badge>
+                                )}
+                              </TableCell>
+                            </TableRow>
+                          ))}
+                        </TableBody>
+                      </Table>
+                    </div>
                   )}
                 </CardContent>
               </Card>
@@ -347,4 +396,8 @@ export function Flow() {
       </div>
     </Layout>
   )
+}
+
+function fmtPerMinuteWindow(windowSec: number): string {
+  return `Rates /min over ${windowSec}s`
 }
