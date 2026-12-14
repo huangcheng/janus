@@ -5,6 +5,7 @@ import { toast } from "sonner"
 import { api } from "../api"
 import { EmptyState, ErrorFlash, Layout } from "../components"
 import { FlowCard } from "../components/flow-card"
+import { Pagination, useClientPagination } from "../components/pagination"
 import { Alert } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -56,6 +57,8 @@ const POLL_RING_ON_MS = 2000
 const POLL_RING_OFF_MS = 5000
 /** The dashboard quotes no rate until this many seconds are covered. */
 const WARMUP_SEC = 5
+/** Recent picks page size. The API already caps the ring window at 40. */
+const PICKS_PAGE_SIZE = 20
 
 const NO_FRESH: { events: FlowEvent[]; capped: boolean } = { events: [], capped: false }
 
@@ -82,6 +85,7 @@ export function Flow() {
   const [updatedAt, setUpdatedAt] = useState<number | null>(null)
   const [fresh, setFresh] = useState(NO_FRESH)
   const [knobBusy, setKnobBusy] = useState(false)
+  const [picksPage, setPicksPage] = useState(1)
   const snapRef = useRef<FlowSnapshot | null>(null)
   const seen = useRef(newSeen())
   const gen = useRef(0)
@@ -161,6 +165,9 @@ export function Flow() {
   }
 
   const ringOn = !!snap?.ring
+  useEffect(() => {
+    if (!ringOn) setPicksPage(1)
+  }, [ringOn])
   const intervalMs = ringOn ? POLL_RING_ON_MS : POLL_RING_OFF_MS
   const windowSec = snap?.window_sec ?? 30
   const router = useMemo(
@@ -187,6 +194,12 @@ export function Flow() {
     [fleet, showPulses, fresh, intervalMs],
   )
   const rows = useMemo(() => (snap ? pickRows(snap) : []), [snap])
+  const {
+    slice: shownRows,
+    pageCount: picksPageCount,
+    page: safePicksPage,
+    total: picksTotal,
+  } = useClientPagination(rows, PICKS_PAGE_SIZE, picksPage)
   const notices = useMemo(() => {
     const out: string[] = []
     if (!snap || !snap.available) return out
@@ -348,96 +361,111 @@ export function Flow() {
                   <div className="flex flex-wrap items-baseline justify-between gap-2">
                     <CardTitle>Recent picks</CardTitle>
                     <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                      {rows.length} shown
+                      {picksTotal === 0
+                        ? "0"
+                        : `${(safePicksPage - 1) * PICKS_PAGE_SIZE + 1}–${Math.min(
+                            safePicksPage * PICKS_PAGE_SIZE,
+                            picksTotal,
+                          )} of ${picksTotal}`}
                     </span>
                   </div>
                   <CardDescription>
-                    Newest first. Tokens by public prefix and comment only — never the key.
-                    Binding opens Router; node opens Nodes.
+                    Newest first, {PICKS_PAGE_SIZE} per page (API keeps at most 40). Tokens by
+                    public prefix and comment only — never the key. Binding opens Router; node
+                    opens Nodes.
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="px-0 pt-0">
-                  {rows.length === 0 ? (
+                  {picksTotal === 0 ? (
                     <p className="px-4 py-6 text-sm text-muted-foreground">No picks recorded yet.</p>
                   ) : (
-                    <div className="max-h-80 overflow-x-auto overflow-y-auto">
-                      <Table flush className="min-w-[36rem] table-fixed">
-                        <TableHeader>
-                          <TableRow>
-                            <TableHead className="w-[7.5rem]">Time</TableHead>
-                            <TableHead className="w-[9rem]">Token</TableHead>
-                            <TableHead className="w-[5.5rem]">Origin</TableHead>
-                            <TableHead>Binding</TableHead>
-                            <TableHead className="w-[7rem]">Node</TableHead>
-                            <TableHead className="w-[5.5rem]" />
-                          </TableRow>
-                        </TableHeader>
-                        <TableBody>
-                          {rows.map((row) => (
-                            <TableRow key={row.id} title={row.detail ?? undefined}>
-                              <TableCell className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                                {row.time}
-                              </TableCell>
-                              <TableCell className="max-w-0">
-                                <div className="flex min-w-0 flex-col gap-0.5">
-                                  <Link
-                                    to="/keys"
-                                    className="truncate font-mono text-xs text-link hover:underline"
-                                    title={row.token}
-                                  >
-                                    {row.token}
-                                  </Link>
-                                  {row.comment && (
-                                    <span
-                                      className="truncate text-[11px] text-muted-foreground"
-                                      title={row.comment}
-                                    >
-                                      {row.comment}
-                                    </span>
-                                  )}
-                                </div>
-                              </TableCell>
-                              <TableCell>
-                                {row.routed ? (
-                                  <span className="font-mono text-xs text-muted-foreground">
-                                    {row.origin}
-                                  </span>
-                                ) : (
-                                  <Badge variant="outline" className="font-normal">
-                                    direct
-                                  </Badge>
-                                )}
-                              </TableCell>
-                              <TableCell className="max-w-0 truncate font-mono text-xs">
-                                <Link
-                                  to="/router"
-                                  className="text-link hover:underline"
-                                  title={row.binding}
-                                >
-                                  {row.binding}
-                                </Link>
-                              </TableCell>
-                              <TableCell className="max-w-0 truncate font-mono text-xs">
-                                <Link
-                                  to="/nodes"
-                                  className="text-link hover:underline"
-                                  title={row.node}
-                                >
-                                  {row.node}
-                                </Link>
-                              </TableCell>
-                              <TableCell>
-                                {row.note && (
-                                  <Badge variant="warning" className="font-normal">
-                                    {row.note}
-                                  </Badge>
-                                )}
-                              </TableCell>
+                    <>
+                      <div className="overflow-x-auto">
+                        <Table flush className="min-w-[36rem] table-fixed">
+                          <TableHeader>
+                            <TableRow>
+                              <TableHead className="w-[7.5rem]">Time</TableHead>
+                              <TableHead className="w-[9rem]">Token</TableHead>
+                              <TableHead className="w-[5.5rem]">Origin</TableHead>
+                              <TableHead>Binding</TableHead>
+                              <TableHead className="w-[7rem]">Node</TableHead>
+                              <TableHead className="w-[5.5rem]" />
                             </TableRow>
-                          ))}
-                        </TableBody>
-                      </Table>
-                    </div>
+                          </TableHeader>
+                          <TableBody>
+                            {shownRows.map((row) => (
+                              <TableRow key={row.id} title={row.detail ?? undefined}>
+                                <TableCell className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                                  {row.time}
+                                </TableCell>
+                                <TableCell className="max-w-0">
+                                  <div className="flex min-w-0 flex-col gap-0.5">
+                                    <Link
+                                      to="/keys"
+                                      className="truncate font-mono text-xs text-link hover:underline"
+                                      title={row.token}
+                                    >
+                                      {row.token}
+                                    </Link>
+                                    {row.comment && (
+                                      <span
+                                        className="truncate text-[11px] text-muted-foreground"
+                                        title={row.comment}
+                                      >
+                                        {row.comment}
+                                      </span>
+                                    )}
+                                  </div>
+                                </TableCell>
+                                <TableCell>
+                                  {row.routed ? (
+                                    <span className="font-mono text-xs text-muted-foreground">
+                                      {row.origin}
+                                    </span>
+                                  ) : (
+                                    <Badge variant="outline" className="font-normal">
+                                      direct
+                                    </Badge>
+                                  )}
+                                </TableCell>
+                                <TableCell className="max-w-0 truncate font-mono text-xs">
+                                  <Link
+                                    to="/router"
+                                    className="text-link hover:underline"
+                                    title={row.binding}
+                                  >
+                                    {row.binding}
+                                  </Link>
+                                </TableCell>
+                                <TableCell className="max-w-0 truncate font-mono text-xs">
+                                  <Link
+                                    to="/nodes"
+                                    className="text-link hover:underline"
+                                    title={row.node}
+                                  >
+                                    {row.node}
+                                  </Link>
+                                </TableCell>
+                                <TableCell>
+                                  {row.note && (
+                                    <Badge variant="warning" className="font-normal">
+                                      {row.note}
+                                    </Badge>
+                                  )}
+                                </TableCell>
+                              </TableRow>
+                            ))}
+                          </TableBody>
+                        </Table>
+                      </div>
+                      <Pagination
+                        page={safePicksPage}
+                        pageCount={picksPageCount}
+                        total={picksTotal}
+                        pageSize={PICKS_PAGE_SIZE}
+                        onPageChange={setPicksPage}
+                      />
+                    </>
                   )}
                 </CardContent>
               </Card>
