@@ -326,33 +326,13 @@ function FlowCardImpl({
             </div>
           </div>
         )}
-        <div className="mt-4 flex flex-col gap-1 border-t border-border/60 pt-3 text-[11px] leading-relaxed text-muted-foreground">
-          <p className="flex flex-wrap items-center gap-x-4 gap-y-1">
-            <span className="inline-flex items-center gap-1.5">
-              <svg viewBox="0 0 16 8" className="h-2 w-4" aria-hidden="true">
-                <line
-                  x1="1"
-                  y1="4"
-                  x2="15"
-                  y2="4"
-                  strokeWidth="1.5"
-                  className="stroke-link"
-                  strokeDasharray="3 2"
-                />
-              </svg>
-              traffic — busier links bolder and faster
-            </span>
-            <span className="inline-flex items-center gap-1.5">
-              <svg viewBox="0 0 16 8" className="h-2 w-4" aria-hidden="true">
-                <line x1="1" y1="4" x2="15" y2="4" strokeWidth="1.5" className="stroke-foreground/35" />
-              </svg>
-              idle — nothing in the window
-            </span>
-          </p>
-          {model.notes.map((note) => (
-            <p key={note}>{note}</p>
-          ))}
-        </div>
+        {model.notes.length > 0 && (
+          <div className="mt-4 flex flex-col gap-1 border-t border-border/60 pt-3 text-[11px] leading-relaxed text-muted-foreground">
+            {model.notes.map((note) => (
+              <p key={note}>{note}</p>
+            ))}
+          </div>
+        )}
       </CardContent>
     </Card>
   )

@@ -16,7 +16,6 @@ import {
   CardTitle,
 } from "@/components/ui/card"
 import { Checkbox } from "@/components/ui/checkbox"
-import { Field, FieldDescription, FieldLabel } from "@/components/ui/field"
 import { Skeleton } from "@/components/ui/skeleton"
 import {
   Table,
@@ -209,7 +208,7 @@ export function Flow() {
   return (
     <Layout
       title="Flow"
-      description="Where requests go as they happen: which binding and which node take each job. Turn on Per-request events to list the calling token in Recent picks."
+      description="Where requests go as they happen: which binding and which node take each job. Record every pick to list calling tokens below."
       actions={
         <Button size="sm" variant="outline" onClick={toggleLive} aria-pressed={!live}>
           {live ? <Pause /> : <Play />}
@@ -266,12 +265,67 @@ export function Flow() {
                 {updatedAt ? ` · ${clock(updatedAt)}` : ""}
               </span>
               {!live && <span className="text-foreground/80">Press Resume to continue.</span>}
+              <span className="text-border" aria-hidden="true">
+                ·
+              </span>
+              <label
+                htmlFor="flow-ring"
+                className="inline-flex cursor-pointer items-center gap-2 text-foreground"
+                title={
+                  knobWaiting
+                    ? "Waiting for the gateway to pick the setting up (it re-reads settings every 2 s)."
+                    : ringOn
+                      ? `Recording the last ${snap.ring?.capacity ?? 4000} picks.`
+                      : "Off by default. On, each pick records token, tier, binding, and node."
+                }
+              >
+                <Checkbox
+                  id="flow-ring"
+                  checked={snap.stored_enabled === true}
+                  disabled={knobBusy}
+                  onCheckedChange={(v) => setKnob(v === true)}
+                />
+                <span className="select-none">Record every pick</span>
+                {knobBusy && <LoaderCircle className="size-3.5 animate-spin text-muted-foreground" />}
+                {knobWaiting && !knobBusy && (
+                  <span className="text-muted-foreground">applying…</span>
+                )}
+              </label>
             </div>
             {notices.length > 0 && (
               <Alert tone="warning" title="Partial view">
                 <p className="text-xs leading-relaxed">{notices.join(" ")}</p>
               </Alert>
             )}
+            <p className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-muted-foreground">
+              <span className="inline-flex items-center gap-1.5">
+                <svg viewBox="0 0 16 8" className="h-2 w-4" aria-hidden="true">
+                  <line
+                    x1="1"
+                    y1="4"
+                    x2="15"
+                    y2="4"
+                    strokeWidth="1.5"
+                    className="stroke-link"
+                    strokeDasharray="3 2"
+                  />
+                </svg>
+                traffic — busier links bolder and faster
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <svg viewBox="0 0 16 8" className="h-2 w-4" aria-hidden="true">
+                  <line
+                    x1="1"
+                    y1="4"
+                    x2="15"
+                    y2="4"
+                    strokeWidth="1.5"
+                    className="stroke-foreground/35"
+                  />
+                </svg>
+                idle — nothing in the window
+              </span>
+            </p>
             {router && (
               <FlowCard
                 model={router}
@@ -288,42 +342,6 @@ export function Flow() {
                 icon={<Server className="size-4" />}
               />
             )}
-            <Card>
-              <CardHeader className="border-b">
-                <CardTitle>Per-request events</CardTitle>
-                <CardDescription>
-                  Off by default. On, each pick records the calling token, tier, binding, and
-                  node — the graphs pulse per pick and Recent picks lists who called.
-                  Tokens show by public prefix and comment only, never the key.
-                </CardDescription>
-              </CardHeader>
-              <CardContent>
-                <Field>
-                  <div className="flex items-start gap-2.5">
-                    <Checkbox
-                      id="flow-ring"
-                      checked={snap.stored_enabled === true}
-                      disabled={knobBusy}
-                      onCheckedChange={(v) => setKnob(v === true)}
-                      className="mt-0.5"
-                    />
-                    <div className="flex min-w-0 flex-1 flex-col gap-1">
-                      <FieldLabel htmlFor="flow-ring" className="cursor-pointer">
-                        Record every pick
-                      </FieldLabel>
-                      <FieldDescription>
-                        {knobWaiting
-                          ? "Waiting for the gateway to pick the setting up (it re-reads settings every 2 s)."
-                          : ringOn
-                            ? `Recording the last ${snap.ring?.capacity ?? 4000} picks.`
-                            : "Not recording. Applies without a restart."}
-                      </FieldDescription>
-                    </div>
-                    {knobBusy && <LoaderCircle className="size-4 animate-spin text-muted-foreground" />}
-                  </div>
-                </Field>
-              </CardContent>
-            </Card>
             {ringOn && (
               <Card>
                 <CardHeader className="border-b">
@@ -334,20 +352,20 @@ export function Flow() {
                     </span>
                   </div>
                   <CardDescription>
-                    Newest first: calling token, verdict or direct, binding, then the node that
-                    took the job.
+                    Newest first. Tokens by public prefix and comment only — never the key.
+                    Binding opens Router; node opens Nodes.
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="px-0 pt-0">
                   {rows.length === 0 ? (
                     <p className="px-4 py-6 text-sm text-muted-foreground">No picks recorded yet.</p>
                   ) : (
-                    <div className="max-h-80 overflow-y-auto">
-                      <Table flush className="table-fixed">
+                    <div className="max-h-80 overflow-x-auto overflow-y-auto">
+                      <Table flush className="min-w-[36rem] table-fixed">
                         <TableHeader>
                           <TableRow>
                             <TableHead className="w-[7.5rem]">Time</TableHead>
-                            <TableHead className="w-[7rem]">Token</TableHead>
+                            <TableHead className="w-[9rem]">Token</TableHead>
                             <TableHead className="w-[5.5rem]">Origin</TableHead>
                             <TableHead>Binding</TableHead>
                             <TableHead className="w-[7rem]">Node</TableHead>
@@ -360,20 +378,53 @@ export function Flow() {
                               <TableCell className="font-mono text-[11px] text-muted-foreground tabular-nums">
                                 {row.time}
                               </TableCell>
-                              <TableCell className="max-w-0 truncate font-mono text-xs" title={row.token}>
-                                {row.token}
+                              <TableCell className="max-w-0">
+                                <div className="flex min-w-0 flex-col gap-0.5">
+                                  <Link
+                                    to="/keys"
+                                    className="truncate font-mono text-xs text-link hover:underline"
+                                    title={row.token}
+                                  >
+                                    {row.token}
+                                  </Link>
+                                  {row.comment && (
+                                    <span
+                                      className="truncate text-[11px] text-muted-foreground"
+                                      title={row.comment}
+                                    >
+                                      {row.comment}
+                                    </span>
+                                  )}
+                                </div>
                               </TableCell>
-                              <TableCell className="font-mono text-xs text-muted-foreground">
-                                {row.origin}
+                              <TableCell>
+                                {row.routed ? (
+                                  <span className="font-mono text-xs text-muted-foreground">
+                                    {row.origin}
+                                  </span>
+                                ) : (
+                                  <Badge variant="outline" className="font-normal">
+                                    direct
+                                  </Badge>
+                                )}
                               </TableCell>
-                              <TableCell
-                                className="max-w-0 truncate font-mono text-xs"
-                                title={row.binding}
-                              >
-                                {row.binding}
+                              <TableCell className="max-w-0 truncate font-mono text-xs">
+                                <Link
+                                  to="/router"
+                                  className="text-link hover:underline"
+                                  title={row.binding}
+                                >
+                                  {row.binding}
+                                </Link>
                               </TableCell>
-                              <TableCell className="max-w-0 truncate font-mono text-xs" title={row.node}>
-                                {row.node}
+                              <TableCell className="max-w-0 truncate font-mono text-xs">
+                                <Link
+                                  to="/nodes"
+                                  className="text-link hover:underline"
+                                  title={row.node}
+                                >
+                                  {row.node}
+                                </Link>
                               </TableCell>
                               <TableCell>
                                 {row.note && (

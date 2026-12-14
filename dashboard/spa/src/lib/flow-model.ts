@@ -243,13 +243,29 @@ function bindingTone(b: FlowBinding): Tone {
   return "ok"
 }
 
+/**
+ * Rate shown for a binding. Event rates (ring on) only count janus-auto
+ * resolutions, so under direct traffic they read 0 while the route is
+ * busy. Prefer a positive event rate; otherwise fall back to the route's
+ * 1m health attempts, which include direct calls.
+ */
+function displayBindingRate(b: FlowBinding): FlowRate {
+  if (b.rate != null && b.rate > 0) return b.rate
+  if (b.attempts_1m != null && b.attempts_1m > 0) return b.attempts_1m
+  if (b.rate != null) return b.rate
+  return b.attempts_1m ?? null
+}
+
 function bindingNode(b: FlowBinding, member: { name: string; tier: Tier }, max: number): FlowNode {
+  const rate = displayBindingRate(b)
+  const fromHealth = !(b.rate != null && b.rate > 0) && (b.attempts_1m ?? 0) > 0
   const facts = [
     // Only when the upstream id is not simply the public name.
     b.upstream ? `serves ${member.name}` : null,
     `tier ${member.tier}`,
     b.weight !== null ? `weight ${b.weight}` : null,
     b.priority !== null ? `priority ${b.priority}` : null,
+    fromHealth ? "rate from route health (includes direct calls)" : null,
     b.attempts_1m !== null
       ? `${b.failures_1m ?? 0} of ${b.attempts_1m} attempts failed in the last 60 s`
       : null,
@@ -259,8 +275,8 @@ function bindingNode(b: FlowBinding, member: { name: string; tier: Tier }, max: 
     // The name sent upstream: the binding's explicit upstream id, else the
     // model's public name (most bindings have no separate id).
     label: `${b.provider} / ${b.upstream ?? member.name}`,
-    rateText: fmtPerMinute(b.rate),
-    rate: b.rate,
+    rateText: fmtPerMinute(rate),
+    rate,
     tone: bindingTone(b),
     badges: [
       ...(b.cooling ? [{ label: "cooling", tone: "bad" as const }] : []),
@@ -268,25 +284,43 @@ function bindingNode(b: FlowBinding, member: { name: string; tier: Tier }, max: 
       ...(b.enabled === false ? [{ label: "off", tone: "muted" as const }] : []),
     ],
     // The busiest binding fills its bar; the rest show their share of it.
-    bar: share(b.rate, max),
+    bar: share(rate, max),
     barTone: bindingTone(b),
     detail: facts.join(" · "),
   }
 }
 
-/** Whether the per-pick ring is on — only affects notes and pulse density. */
+/** Kept for call-site compatibility; ring state no longer changes card notes. */
 export type CardSource = { ringOn: boolean }
 
-/** Serving rate of one tier: sum of its members' binding rates (same
- * numbers the right column shows). Counter-based `tier_rates` only count
- * auto-router verdicts and go quiet while direct traffic still hits the
- * bindings — so they must not feed the meter. */
-function servingTier(r: FlowRouter): Record<Tier, FlowRate> {
+/** Active rows first (already rate-sorted), then idle; fill the default
+ * top from that order so a quiet window does not bury the hot ones. */
+function takeTop(
+  nodes: FlowNode[],
+  top: number,
+  noun: string,
+): { targets: FlowNode[]; targetsRest: FlowNode[]; targetMore: string | null } {
+  const active = nodes.filter((n) => (n.rate ?? 0) > 0)
+  const idle = nodes.filter((n) => !(n.rate ?? 0))
+  const ranked = [...active, ...idle]
+  const targets = ranked.slice(0, top)
+  const targetsRest = ranked.slice(top)
+  return {
+    targets,
+    targetsRest,
+    targetMore: targetsRest.length ? `+${targetsRest.length} more ${noun}` : null,
+  }
+}
+
+/** Serving rate of one tier from the same numbers the right column shows. */
+function servingTier(
+  members: { tier: Tier; bindings: FlowBinding[] }[],
+): Record<Tier, FlowRate> {
   const out = {} as Record<Tier, FlowRate>
   for (const tier of TIERS) {
-    const rates = r.members
+    const rates = members
       .filter((m) => m.tier === tier)
-      .flatMap((m) => m.bindings.map((b) => b.rate))
+      .flatMap((m) => m.bindings.map((b) => displayBindingRate(b)))
     out[tier] = rates.length ? total(...rates) : 0
   }
   return out
@@ -294,31 +328,37 @@ function servingTier(r: FlowRouter): Record<Tier, FlowRate> {
 
 /** The auto-router card: hub → bindings. Callers are listed under Recent
  * picks when the per-pick ring is on. */
-export function routerCard(r: FlowRouter, o: CardSource): FlowCardModel {
+export function routerCard(r: FlowRouter, _o: CardSource): FlowCardModel {
   const ranked = r.members
     .flatMap((member) => member.bindings.map((b) => ({ b, member })))
-    .sort((x, y) => rateFirst(x.b, y.b))
-  const max = Math.max(0, ...ranked.map(({ b }) => b.rate ?? 0))
+    .sort((x, y) =>
+      rateFirst({ rate: displayBindingRate(x.b) }, { rate: displayBindingRate(y.b) }),
+    )
+  const displayRates = ranked.map(({ b }) => displayBindingRate(b))
+  const max = Math.max(0, ...displayRates.map((rate) => rate ?? 0))
   const allTargets = ranked.map(({ b, member }) => bindingNode(b, member, max))
-  const targets = allTargets.slice(0, TARGET_TOP)
-  const targetsRest = allTargets.slice(TARGET_TOP)
-  const byTier = servingTier(r)
+  const { targets, targetsRest, targetMore } = takeTop(allTargets, TARGET_TOP, "bindings")
+  const byTier = servingTier(r.members)
   const tierRates = TIERS.map((t) => byTier[t])
   const routed = total(...tierRates)
   const refused = total(...REFUSED.map((name) => r.refused_rates[name] ?? null))
-  const fallback: FlowNode = {
-    key: "refused",
-    label: "Refused before a pick",
-    rateText: fmtPerMinute(refused),
-    rate: refused,
-    tone: refused ? "bad" : "muted",
-    badges: [],
-    bar: null,
-    barTone: "muted",
-    detail: REFUSED.map((name) => `${name} ${fmtPerMinute(r.refused_rates[name] ?? null)}`).join(
-      " · ",
-    ),
-  }
+  // Hide a quiet refused row — zeros only clutter the destinations column.
+  const fallback: FlowNode | null =
+    refused && refused > 0
+      ? {
+          key: "refused",
+          label: "Refused before a pick",
+          rateText: fmtPerMinute(refused),
+          rate: refused,
+          tone: "bad",
+          badges: [],
+          bar: null,
+          barTone: "muted",
+          detail: REFUSED.map(
+            (name) => `${name} ${fmtPerMinute(r.refused_rates[name] ?? null)}`,
+          ).join(" · "),
+        }
+      : null
   const notes: string[] = []
   if (!r.enabled) notes.push("Auto router is off, so nothing resolves through it.")
   else if (!r.routable) notes.push("No tier member can serve right now.")
@@ -332,11 +372,6 @@ export function routerCard(r: FlowRouter, o: CardSource): FlowCardModel {
         .join(" · ")}`,
     )
   }
-  notes.push(
-    o.ringOn
-      ? "Binding rates and the pick list come from the gateway's per-pick events."
-      : "Binding rates come from the gateway's 60 s route window. Turn on Per-request events to list who is calling below.",
-  )
   const shareOf = (rate: FlowRate) => (rate !== null && routed ? rate / routed : 0)
   const configured = TIERS.some((t) => (r.tiers[t] ?? []).length)
   return {
@@ -362,11 +397,10 @@ export function routerCard(r: FlowRouter, o: CardSource): FlowCardModel {
         : null,
     hub: { label: r.model ?? "janus-auto", sub: "auto router" },
     targetTitle: "Serving",
-    targetTotal: total(...ranked.map(({ b }) => b.rate)),
+    targetTotal: total(...displayRates),
     targets,
     targetsRest,
-    targetMore:
-      targetsRest.length > 0 ? `+${targetsRest.length} more bindings` : null,
+    targetMore,
     targetKeys: targets.map((t) => t.key),
     fallback,
     links: [
@@ -377,7 +411,9 @@ export function routerCard(r: FlowRouter, o: CardSource): FlowCardModel {
         rate: t.rate,
         tone: t.tone,
       })),
-      { key: "out:refused", from: "hub", to: "refused", rate: refused, tone: fallback.tone },
+      ...(fallback
+        ? [{ key: "out:refused", from: "hub", to: "refused", rate: refused, tone: fallback.tone }]
+        : []),
     ],
     notes,
     empty: configured ? null : "No tier members configured. Add models to a tier on the Router page.",
@@ -386,7 +422,7 @@ export function routerCard(r: FlowRouter, o: CardSource): FlowCardModel {
 
 /** The dispatch card: hub → workers. Callers are listed under Recent picks
  * when the per-pick ring is on. */
-export function fleetCard(f: FlowFleet, masterName: string, o: CardSource): FlowCardModel {
+export function fleetCard(f: FlowFleet, masterName: string, _o: CardSource): FlowCardModel {
   const workers = [...f.workers].sort(
     (a, b) => rateFirst(a, b) || a.node.localeCompare(b.node),
   )
@@ -435,24 +471,28 @@ export function fleetCard(f: FlowFleet, masterName: string, o: CardSource): Flow
       detail: facts.join(" · "),
     }
   })
-  const targets = allWorkers.slice(0, TARGET_TOP)
-  const targetsRest = allWorkers.slice(TARGET_TOP)
+  const { targets, targetsRest, targetMore } = takeTop(allWorkers, TARGET_TOP, "workers")
   const pooled = workers.length > 0
   const localReasons = Object.entries(f.local_rates)
     .filter(([, rate]) => rate)
     .map(([reason, rate]) => `${reason} ${fmtPerMinute(rate)}`)
     .join(" · ")
-  const fallback: FlowNode = {
-    key: "local",
-    label: pooled ? "Master-local fallback" : "Runs on the master",
-    rateText: fmtPerMinute(f.local_rate),
-    rate: f.local_rate,
-    tone: !pooled ? "ok" : f.local_rate ? "warn" : "muted",
-    badges: [],
-    bar: null,
-    barTone: "muted",
-    detail: localReasons || null,
-  }
+  // Empty pool: always show that work runs on the master. Pooled: only when
+  // master-local fallback actually fired in the window.
+  const showLocal = !pooled || ((f.local_rate ?? 0) > 0)
+  const fallback: FlowNode | null = showLocal
+    ? {
+        key: "local",
+        label: pooled ? "Master-local fallback" : "Runs on the master",
+        rateText: fmtPerMinute(f.local_rate),
+        rate: f.local_rate,
+        tone: !pooled ? "ok" : "warn",
+        badges: [],
+        bar: null,
+        barTone: "muted",
+        detail: localReasons || null,
+      }
+    : null
   const inflight = total(...workers.map((w) => w.inflight))
   const ceiling = total(...workers.map((w) => w.effective_capacity ?? w.capacity ?? null))
   const load = inflight !== null && ceiling !== null && ceiling > 0 ? inflight / ceiling : null
@@ -469,11 +509,6 @@ export function fleetCard(f: FlowFleet, masterName: string, o: CardSource): Flow
         .join(" · ")}`,
     )
   }
-  notes.push(
-    o.ringOn
-      ? "Worker rates and the pick list come from the gateway's per-pick events / counters."
-      : "Turn on Per-request events to list who is calling below.",
-  )
   return {
     title: "Fleet dispatch",
     description: `Which node the master ${masterName} sends each job to, and when it keeps the job itself.`,
@@ -495,7 +530,7 @@ export function fleetCard(f: FlowFleet, masterName: string, o: CardSource): Flow
     targetTotal: total(...workers.map((w) => w.rate)),
     targets,
     targetsRest,
-    targetMore: targetsRest.length > 0 ? `+${targetsRest.length} more workers` : null,
+    targetMore,
     targetKeys: targets.map((t) => t.key),
     fallback,
     links: [
@@ -506,7 +541,17 @@ export function fleetCard(f: FlowFleet, masterName: string, o: CardSource): Flow
         rate: t.rate,
         tone: t.tone,
       })),
-      { key: "out:local", from: "hub", to: "local", rate: f.local_rate, tone: fallback.tone },
+      ...(fallback
+        ? [
+            {
+              key: "out:local",
+              from: "hub",
+              to: "local",
+              rate: f.local_rate,
+              tone: fallback.tone,
+            },
+          ]
+        : []),
     ],
     notes,
     empty: null,
@@ -604,11 +649,15 @@ export type PickRow = {
   id: string
   time: string
   token: string
+  /** Token comment shown under the public prefix; never the secret. */
+  comment: string | null
+  /** True when the request named the virtual model (a resolution). */
+  routed: boolean
   origin: string
   binding: string
   node: string
   note: string | null
-  /** The calling token's comment, for the row's tooltip. */
+  /** Full token comment for the row tooltip when truncated. */
   detail: string | null
 }
 
@@ -639,15 +688,18 @@ export function pickRows(snap: FlowSnapshot): PickRow[] {
     // tier its failover walk is armed with, and that is not a verdict.
     const routed = virtual !== null && e.requested === virtual
     const origin = routed ? (e.tier ?? "no tier") : "direct"
+    const comment = e.token?.comment ?? null
     return {
       id: `${e.boot_id}:${e.idx}`,
       time: clock(e.ts_ms),
       token: e.token?.label ?? "no token",
+      comment,
+      routed,
       origin,
       binding: `${provider}/${target}`,
       node: e.node ? shortNode(e.node) : "master",
       note: e.attempt > 1 ? `attempt ${e.attempt}` : null,
-      detail: e.token?.comment ?? null,
+      detail: comment,
     }
   })
 }
