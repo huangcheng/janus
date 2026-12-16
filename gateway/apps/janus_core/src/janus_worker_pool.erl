@@ -4,8 +4,8 @@
 %%%
 %%% Tracks hello'd workers, drain → sticky transitions, and selection.
 %%% Pure state helpers are exported for eunit; the gen_server owns
-%%% timers, `monitor_nodes`, and sticky persistence in
-%%% `worker_sticky_drained`.
+%%% timers and `monitor_nodes`. Sticky table I/O lives in
+%%% {@link janus_worker_pool_sticky} (async off the mailbox).
 %%%
 %%% Scheduler v2 (`docs/superpowers/plans/2026-10-10-scheduler-v2.md`):
 %%% the READ PATH moved off the gen_server — {@link pick/1} runs in the
@@ -1629,7 +1629,7 @@ init([]) ->
             Stop;
         ok ->
             Adopted = ensure_sched_tables(),
-            Sticky = load_sticky(),
+            Sticky = janus_worker_pool_sticky:load(),
             _ = maybe_monitor_nodes(),
             %% Immediate post-adopt reconcile (spec Part 0.5): resets already
             %% applied on adopt; empty at a cold boot.
@@ -1677,6 +1677,8 @@ handle_call(sched_stats, _From, State) ->
     %% knobs + display EWMA + raw public-table rows.
     {reply, sched_stats_map(State), State};
 handle_call({undrain, Node}, _From, #state{pool = Pool} = State) ->
+    %% In-memory undrain first; sticky DELETE is async so a slow DB
+    %% cannot wedge this call (sticky table is eventual).
     ok = sticky_delete(Node),
     Pool1 = apply_undrain(Pool, Node),
     %% Member dropped: remove the live drain row — a missing row
@@ -2126,6 +2128,7 @@ do_drain_idle(Node, #state{pool = Pool} = State0) ->
             {Pool1, BecameSticky} = apply_drain_idle(Pool, Node),
             case BecameSticky of
                 true ->
+                    %% In-memory sticky first; INSERT is async (DB eventual).
                     ok = sticky_insert(Node),
                     %% Member removed (sticky): drop the live drain row so the
                     %% node refuses picks until undrain + re-hello.
@@ -4113,113 +4116,13 @@ now_mono() ->
     erlang:monotonic_time(millisecond).
 
 %%%===================================================================
-%%% Sticky persistence (worker_sticky_drained)
+%%% Sticky persistence — thin re-exports (peeled to janus_worker_pool_sticky)
 %%%===================================================================
 
-load_sticky() ->
-    case q(<<"SELECT node_name FROM worker_sticky_drained">>, []) of
-        {ok, Rows} ->
-            lists:filtermap(
-                fun(R) ->
-                    case row_node(R) of
-                        {ok, Node} ->
-                            {true, Node};
-                        {error, Bad} ->
-                            logger:error(#{
-                                what => janus_worker_pool_sticky_bad_row,
-                                row => Bad
-                            }),
-                            false
-                    end
-                end,
-                Rows
-            );
-        {error, Reason} ->
-            %% Empty sticky on failure would re-admit drained workers —
-            %% refuse boot and let the supervisor retry (spec §3.4).
-            logger:error(#{what => janus_worker_pool_sticky_load_failed, reason => Reason}),
-            error({sticky_load_failed, Reason})
-    end.
-
+%% Async: in-memory sticky membership is already updated by the caller;
+%% DB write must not block the pool mailbox.
 sticky_insert(Node) ->
-    Name = node_name_bin(Node),
-    case
-        q(
-            <<
-                "INSERT INTO worker_sticky_drained (node_name) VALUES (?) "
-                "ON CONFLICT (node_name) DO NOTHING"
-            >>,
-            [Name]
-        )
-    of
-        {ok, _} ->
-            ok;
-        {error, Reason} ->
-            logger:warning(#{
-                what => janus_worker_pool_sticky_insert_failed,
-                node => Node,
-                reason => Reason
-            }),
-            ok
-    end.
+    janus_worker_pool_sticky:insert_async(Node).
 
 sticky_delete(Node) ->
-    Name = node_name_bin(Node),
-    case q(<<"DELETE FROM worker_sticky_drained WHERE node_name = ?">>, [Name]) of
-        {ok, _} ->
-            ok;
-        {error, Reason} ->
-            logger:warning(#{
-                what => janus_worker_pool_sticky_delete_failed,
-                node => Node,
-                reason => Reason
-            }),
-            ok
-    end.
-
-node_name_bin(Node) when is_atom(Node) ->
-    atom_to_binary(Node, utf8).
-
-row_node([Name]) ->
-    row_node(Name);
-row_node({Name}) ->
-    row_node(Name);
-row_node(Name) when is_atom(Name) ->
-    {ok, Name};
-row_node(Name) when is_binary(Name) ->
-    parse_node_name(Name);
-row_node(Name) when is_list(Name) ->
-    parse_node_name(list_to_binary(Name));
-row_node(Other) ->
-    {error, Other}.
-
-%% Bound atom creation: Erlang long names look like name@host; reject
-%% empty / oversized / @-less TEXT before binary_to_atom.
-parse_node_name(Bin) when is_binary(Bin) ->
-    Size = byte_size(Bin),
-    case Size > 0 andalso Size =< 255 andalso binary:match(Bin, <<"@">>) =/= nomatch of
-        true ->
-            {ok, binary_to_atom(Bin, utf8)};
-        false ->
-            {error, Bin}
-    end.
-
-q(Sql, Params) ->
-    try
-        case janus_db_conn:backend() of
-            postgres -> janus_db_conn:query(rewrite_pg(Sql), Params);
-            _ -> janus_db_conn:query(Sql, Params)
-        end
-    catch
-        Class:Reason -> {error, {Class, Reason}}
-    end.
-
-rewrite_pg(Sql) ->
-    rewrite_pg(Sql, 1).
-
-rewrite_pg(<<"?", Rest/binary>>, N) ->
-    <<"$", (integer_to_binary(N))/binary, (rewrite_pg(Rest, N + 1))/binary>>;
-rewrite_pg(<<C, Rest/binary>>, N) ->
-    <<C, (rewrite_pg(Rest, N))/binary>>;
-rewrite_pg(<<>>, _N) ->
-    <<>>.
+    janus_worker_pool_sticky:delete_async(Node).
