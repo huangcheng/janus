@@ -239,11 +239,14 @@ function FlowCardImpl({
   pulses,
   paused,
   icon,
+  headerAction,
 }: {
   model: FlowCardModel
   pulses: Pulse[]
   paused: boolean
   icon: ReactNode
+  /** Optional header control (the Model routing card's picker). */
+  headerAction?: ReactNode
 }) {
   const body = useRef<HTMLDivElement>(null)
   const [expandTargets, setExpandTargets] = useState(false)
@@ -279,9 +282,10 @@ function FlowCardImpl({
           ))}
         </CardTitle>
         <CardDescription>{model.description}</CardDescription>
-        {model.meter && (
+        {(model.meter || headerAction) && (
           <CardAction>
-            <Meter meter={model.meter} />
+            {headerAction}
+            {model.meter && <Meter meter={model.meter} />}
           </CardAction>
         )}
       </CardHeader>

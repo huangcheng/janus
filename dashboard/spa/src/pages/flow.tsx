@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { GitBranch, LoaderCircle, Pause, Play, Server } from "lucide-react"
+import { GitBranch, LoaderCircle, Pause, Play, Server, Waypoints } from "lucide-react"
 import { Link } from "@tanstack/react-router"
 import { toast } from "sonner"
 import { api } from "../api"
@@ -19,6 +19,13 @@ import {
 import { Checkbox } from "@/components/ui/checkbox"
 import { Skeleton } from "@/components/ui/skeleton"
 import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select"
+import {
   Table,
   TableBody,
   TableCell,
@@ -31,7 +38,9 @@ import {
   PULSE_CAP,
   fleetCard,
   fleetPulses,
+  fmtPerMinute,
   freshEvents,
+  modelRouteCard,
   newSeen,
   pickRows,
   routerCard,
@@ -41,8 +50,9 @@ import {
 } from "@/lib/flow-model"
 
 /**
- * Flow page: two live graphs of where requests go — which binding the
- * auto router serves, and which node the master picks.
+ * Flow page: three live graphs of where requests go — which binding the
+ * auto router serves, which bindings a directly-called bound model fans
+ * out to, and which node the master picks.
  *
  * Rates are per-minute averages over a rolling window that the dashboard
  * computes from the gateway's counters / route health, so they exist on
@@ -86,6 +96,7 @@ export function Flow() {
   const [fresh, setFresh] = useState(NO_FRESH)
   const [knobBusy, setKnobBusy] = useState(false)
   const [picksPage, setPicksPage] = useState(1)
+  const [pickedName, setPickedName] = useState<string | null>(null)
   const snapRef = useRef<FlowSnapshot | null>(null)
   const seen = useRef(newSeen())
   const gen = useRef(0)
@@ -181,6 +192,22 @@ export function Flow() {
         : null,
     [snap, ringOn],
   )
+  // Busiest bound model first; the picker lists them in this order.
+  const boundModels = useMemo(
+    () =>
+      [...(snap?.models ?? [])].sort(
+        (a, b) => (b.rate ?? -1) - (a.rate ?? -1) || a.name.localeCompare(b.name),
+      ),
+    [snap],
+  )
+  // A manual pick sticks while the model exists; otherwise the hottest
+  // model with traffic, otherwise the first bound one.
+  const picked =
+    boundModels.find((m) => m.name === pickedName) ??
+    boundModels.find((m) => (m.rate ?? 0) > 0) ??
+    boundModels[0] ??
+    null
+  const modelRoute = useMemo(() => (picked ? modelRouteCard(picked) : null), [picked])
   const showPulses = live && !fresh.capped
   const routerPulseList = useMemo(
     () =>
@@ -192,6 +219,13 @@ export function Flow() {
   const fleetPulseList = useMemo(
     () => (fleet && showPulses ? fleetPulses(fleet, fresh.events, intervalMs) : []),
     [fleet, showPulses, fresh, intervalMs],
+  )
+  const modelPulseList = useMemo(
+    () =>
+      modelRoute && showPulses && picked
+        ? routerPulses(modelRoute, fresh.events, picked.name, intervalMs)
+        : [],
+    [modelRoute, showPulses, fresh, picked, intervalMs],
   )
   const rows = useMemo(() => (snap ? pickRows(snap) : []), [snap])
   const {
@@ -345,6 +379,32 @@ export function Flow() {
                 pulses={routerPulseList}
                 paused={!live}
                 icon={<GitBranch className="size-4" />}
+              />
+            )}
+            {modelRoute && picked && (
+              <FlowCard
+                model={modelRoute}
+                pulses={modelPulseList}
+                paused={!live}
+                icon={<Waypoints className="size-4" />}
+                headerAction={
+                  <Select value={picked.name} onValueChange={setPickedName}>
+                    <SelectTrigger
+                      size="sm"
+                      className="max-w-[16rem] font-mono text-xs"
+                      aria-label="Pick a bound model"
+                    >
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {boundModels.map((m) => (
+                        <SelectItem key={m.name} value={m.name} className="font-mono text-xs">
+                          {m.name} · {fmtPerMinute(m.rate)}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                }
               />
             )}
             {fleet && (

@@ -35,6 +35,16 @@ export type FlowMember = {
   bindings: FlowBinding[]
 }
 
+/** One bound model of the catalog with its routes, for the Model routing
+ * card. Catalog order on the wire; the page ranks by rate. */
+export type FlowModelRoute = {
+  name: string
+  model_id: number
+  enabled: boolean
+  rate: FlowRate
+  bindings: FlowBinding[]
+}
+
 export type FlowRouter = {
   model: string | null
   enabled: boolean
@@ -135,6 +145,7 @@ export type FlowSnapshot = {
   sched_error?: string | null
   stored_enabled?: boolean | null
   router?: FlowRouter
+  models?: FlowModelRoute[]
   fleet?: FlowFleet
   agents?: FlowAgents
   recent?: FlowEvent[]
@@ -256,13 +267,17 @@ function displayBindingRate(b: FlowBinding): FlowRate {
   return b.attempts_1m ?? null
 }
 
-function bindingNode(b: FlowBinding, member: { name: string; tier: Tier }, max: number): FlowNode {
+function bindingNode(
+  b: FlowBinding,
+  member: { name: string; tier?: Tier },
+  max: number,
+): FlowNode {
   const rate = displayBindingRate(b)
   const fromHealth = !(b.rate != null && b.rate > 0) && (b.attempts_1m ?? 0) > 0
   const facts = [
     // Only when the upstream id is not simply the public name.
     b.upstream ? `serves ${member.name}` : null,
-    `tier ${member.tier}`,
+    member.tier !== undefined ? `tier ${member.tier}` : null,
     b.weight !== null ? `weight ${b.weight}` : null,
     b.priority !== null ? `priority ${b.priority}` : null,
     fromHealth ? "rate from route health (includes direct calls)" : null,
@@ -417,6 +432,42 @@ export function routerCard(r: FlowRouter, _o: CardSource): FlowCardModel {
     ],
     notes,
     empty: configured ? null : "No tier members configured. Add models to a tier on the Router page.",
+  }
+}
+
+/** The Model routing card: hub → the picked bound model's bindings.
+ * Same rows as the router card, but the model was called directly — no
+ * tiers, no refused row; the picker in the header chooses the model. */
+export function modelRouteCard(m: FlowModelRoute): FlowCardModel {
+  const ranked = [...m.bindings].sort((a, b) =>
+    rateFirst({ rate: displayBindingRate(a) }, { rate: displayBindingRate(b) }),
+  )
+  const displayRates = ranked.map((b) => displayBindingRate(b))
+  const max = Math.max(0, ...displayRates.map((rate) => rate ?? 0))
+  const allTargets = ranked.map((b) => bindingNode(b, { name: m.name }, max))
+  const { targets, targetsRest, targetMore } = takeTop(allTargets, TARGET_TOP, "bindings")
+  return {
+    title: "Model routing",
+    description: `Where traffic for ${m.name} is being served.`,
+    badges: [{ label: m.enabled ? "on" : "off", tone: m.enabled ? "ok" : "muted" }],
+    meter: null,
+    hub: { label: m.name, sub: "direct" },
+    targetTitle: "Bindings",
+    targetTotal: m.rate,
+    targets,
+    targetsRest,
+    targetMore,
+    targetKeys: targets.map((t) => t.key),
+    fallback: null,
+    links: targets.map((t) => ({
+      key: `out:${t.key}`,
+      from: "hub",
+      to: t.key,
+      rate: t.rate,
+      tone: t.tone,
+    })),
+    notes: m.enabled ? [] : ["Model is off; bindings will not take traffic."],
+    empty: null,
   }
 }
 
