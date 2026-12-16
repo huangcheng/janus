@@ -213,7 +213,8 @@ pool_counter_rows(Stats) ->
         {{counter, sched_reserve_purged_total, []}, Ctr(reserve_purged)},
         {{counter, sched_note_inflight_deprecated_total, []}, Ctr(note_inflight_deprecated)},
         {{counter, sched_release_barrier_timeout_total, []}, Ctr(release_barrier_timeout)},
-        {{counter, sched_knobs_off_total, []}, Ctr(knobs_off)}
+        {{counter, sched_knobs_off_total, []}, Ctr(knobs_off)},
+        {{counter, sched_zombie_drain_total, []}, Ctr(zombie_drain)}
     ]
     %% Enum-bounded label sets (geo_match: 3 values; dispatch_local:
     %% the reason enum incl. unary_fallback; probe_skip: five v2

@@ -636,6 +636,9 @@ dispatch(WorkerNode, JobRef, Fields, WantStream, LocalFun, Fallback) ->
                             %% (late, not absent — spec Part 0.11); the
                             %% master executes locally. Purge reclaims.
                             ok = note_dispatch_local(ack_miss),
+                            %% Zombie budget (sched.zombie_drain, default
+                            %% off): repeated ack_miss → hard drain.
+                            ok = note_zombie_ack_miss(WorkerNode),
                             LocalFun();
                         {error, {worker_rejected, _Code, _Msg}} ->
                             %% Mirror of the timeout branch with ONE
@@ -917,6 +920,11 @@ note_dispatch_local(Reason) ->
         _:_ -> ok
     end,
     ok.
+
+%% Feed the pool's zombie failure budget (knob-gated inside the pool;
+%% cast is always cheap / tolerant — worker nodes have no pool).
+note_zombie_ack_miss(WorkerNode) when is_atom(WorkerNode) ->
+    sched_cast({zombie_ack_miss, WorkerNode}).
 
 %%--------------------------------------------------------------------
 %% Non-stream relay

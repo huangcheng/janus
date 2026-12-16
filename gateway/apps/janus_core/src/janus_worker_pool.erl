@@ -305,7 +305,10 @@
     %% flooded 23 MB of nodedown logs in 20 min and rotated away the
     %% trigger evidence): Node => {Count, WindowStartMs, Suppressed,
     %% LastWarnMs} over a 10 s monotonic window. See note_nodedown/2.
-    flap = #{} :: #{node() => {non_neg_integer(), integer(), non_neg_integer(), integer()}}
+    flap = #{} :: #{node() => {non_neg_integer(), integer(), non_neg_integer(), integer()}},
+    %% Zombie ack/probe failure budget (janus_worker_zombie) — Node =>
+    %% recent failure timestamps. Appended last (append-only field order).
+    zombie_budget = #{} :: map()
 }).
 
 %%%===================================================================
@@ -653,7 +656,11 @@ knobs() ->
         ack_deadline_ms => maps:get(ack_deadline_ms, Vals, janus_sched_knobs:ack_deadline_ms()),
         probe_force => Force =:= true,
         unary_fallback => maps:get(unary_fallback, Vals, false),
-        geo_desired => maps:get(geo, Vals, false)
+        geo_desired => maps:get(geo, Vals, false),
+        zombie_drain => maps:get(zombie_drain, Vals, false),
+        zombie_window_ms => maps:get(zombie_window_ms, Vals, 60_000),
+        zombie_threshold => maps:get(zombie_threshold, Vals, 5),
+        pool_watchdog => maps:get(pool_watchdog, Vals, false)
     }.
 
 -spec rtt_enabled() -> boolean().
@@ -1697,6 +1704,10 @@ handle_cast({note_inflight, Node, _Delta}, State) ->
     ok = bump(note_inflight_deprecated),
     _ = Node,
     {noreply, State};
+handle_cast({zombie_ack_miss, Node}, State) when is_atom(Node) ->
+    %% Job-path ack_miss from janus_http_worker_client — feeds the
+    %% zombie budget when sched.zombie_drain is on (default off).
+    {noreply, maybe_zombie_note(Node, ack_miss, State)};
 %% -- Scheduler v2 `{sched, 2, _}` casts (spec Part 0.11 / A.3 / A.4).
 %% Sent via gen_server:cast => an older master's catch-all below drops
 %% and counts them (delivery-class tolerance, spec Part 0.10). --
@@ -1845,7 +1856,8 @@ handle_info({probe_ack_timeout, JobRef}, State) ->
                 node => Node,
                 job_ref => binary:encode_hex(JobRef)
             }),
-            {noreply, probe_clear(JobRef, Node, State)};
+            State1 = probe_clear(JobRef, Node, State),
+            {noreply, maybe_zombie_note(Node, probe_ack_timeout, State1)};
         _ ->
             %% Acked in time, already completed, or post-abort: no-op.
             {noreply, State}
@@ -2117,6 +2129,34 @@ do_drain(Node, #state{pool = Pool} = State) ->
                 State#state{pool = Pool1}
         end,
     State1.
+
+%% Zombie failure budget → existing hard drain (knob default off).
+maybe_zombie_note(Node, Kind, #state{zombie_budget = Budget} = State) ->
+    case
+        janus_sched_knobs:zombie_drain_enabled() andalso
+            janus_worker_zombie:should_track(Kind)
+    of
+        false ->
+            State;
+        true ->
+            Window = janus_sched_knobs:zombie_window_ms(),
+            Threshold = janus_sched_knobs:zombie_threshold(),
+            case janus_worker_zombie:note(Budget, Node, now_mono(), Window, Threshold) of
+                {continue, Budget1, _Count} ->
+                    State#state{zombie_budget = Budget1};
+                {drain, Budget1, Count} ->
+                    ok = bump(zombie_drain),
+                    logger:warning(#{
+                        what => janus_worker_zombie_drain,
+                        node => Node,
+                        kind => Kind,
+                        count => Count,
+                        window_ms => Window,
+                        threshold => Threshold
+                    }),
+                    do_drain(Node, State#state{zombie_budget = Budget1})
+            end
+    end.
 
 do_drain_idle(Node, #state{pool = Pool} = State0) ->
     State = forget_timer(Node, State0),
@@ -3605,6 +3645,10 @@ sched_stats_map(#state{
         geo_enabled => geo_enabled_safe(),
         rtt_enabled => Rtt,
         health_enabled => Health,
+        zombie_drain => maps:get(zombie_drain, Vals, false),
+        zombie_window_ms => maps:get(zombie_window_ms, Vals, 60_000),
+        zombie_threshold => maps:get(zombie_threshold, Vals, 5),
+        pool_watchdog => maps:get(pool_watchdog, Vals, false),
         model_sync_interval_sec => SyncSec,
         knobs_source => Src#{model_sync_interval_sec => SyncSrc},
         mmdb_present => janus_sched_knobs:mmdb_present(),

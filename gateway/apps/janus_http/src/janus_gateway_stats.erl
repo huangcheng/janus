@@ -433,6 +433,8 @@ sched_json(Data) when is_map(Data) ->
         %% v2.1 C.4: knob-off blindness guard counter (0 until the
         %% first admission on an all-off pool; additive key).
         knobs_off_total => Ctr(knobs_off),
+        %% Zombie auto-drain (sched.zombie_drain, default off).
+        zombie_drain_total => Ctr(zombie_drain),
         %% v2.1 C.3: this image's stamped git SHA (additive key; the
         %% literal <<"unknown">> when the build-arg was missing — never
         %% empty). Workers also report per-worker shas in the workers

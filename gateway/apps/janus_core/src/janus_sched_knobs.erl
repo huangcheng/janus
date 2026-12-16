@@ -14,6 +14,10 @@
     resolve_sched/0,
     resolve_sched/2,
     ack_deadline_ms/0,
+    zombie_drain_enabled/0,
+    zombie_window_ms/0,
+    zombie_threshold/0,
+    pool_watchdog_enabled/0,
     resolve_model_sync_interval/0,
     resolve_model_sync_interval/2,
     resolve_fleet_desired/0,
@@ -58,6 +62,17 @@
 -define(ACK_DEADLINE_DEFAULT, 15_000).
 -define(ACK_DEADLINE_MIN, 1_000).
 -define(ACK_DEADLINE_MAX, 120_000).
+%% Zombie auto-drain (default OFF): sliding window of job ack_miss +
+%% probe_ack_timeout per node → hard drain via existing do_drain path.
+-define(ZOMBIE_WINDOW_DEFAULT, 60_000).
+-define(ZOMBIE_WINDOW_MIN, 1_000).
+-define(ZOMBIE_WINDOW_MAX, 600_000).
+-define(ZOMBIE_THRESHOLD_DEFAULT, 5).
+-define(ZOMBIE_THRESHOLD_MIN, 1).
+-define(ZOMBIE_THRESHOLD_MAX, 100).
+%% Pool watchdog (default OFF): restart janus_worker_pool after sustained
+%% available/0 probe failures. Commit 3 wires the child; knob resolves here.
+-define(POOL_WATCHDOG_DEFAULT, false).
 
 %%%===================================================================
 %%% PT raw accessors (master distribute_settings writers)
@@ -199,7 +214,8 @@ fleet_boot_enabled() ->
 
 %% @doc Returns `{Values, Sources}` for sched knobs.
 %% Values:
-%% `#{health,rtt,geo,probe,probe_max_hourly,unary_fallback,ack_deadline_ms}`.
+%% `#{health,rtt,geo,probe,probe_max_hourly,unary_fallback,ack_deadline_ms,
+%%    zombie_drain,zombie_window_ms,zombie_threshold,pool_watchdog}`.
 %% Sources: same keys → `settings | env | default`.
 -spec resolve_sched(undefined | map(), map()) -> {map(), map()}.
 resolve_sched(Raw, Env) when is_map(Env) ->
@@ -210,6 +226,10 @@ resolve_sched(Raw, Env) when is_map(Env) ->
     {U, Us} = bool_field(Raw, <<"unary_fallback">>, Env, <<"JANUS_SCHED_UNARY_FALLBACK">>, false),
     {M, Ms} = probe_max_field(Raw, Env),
     {A, As} = ack_deadline_field(Raw, Env),
+    {Zd, Zds} = bool_field(Raw, <<"zombie_drain">>, Env, <<"JANUS_SCHED_ZOMBIE_DRAIN">>, false),
+    {Zw, Zws} = zombie_window_field(Raw, Env),
+    {Zt, Zts} = zombie_threshold_field(Raw, Env),
+    {Pw, Pws} = bool_field(Raw, <<"pool_watchdog">>, Env, <<"JANUS_SCHED_POOL_WATCHDOG">>, false),
     {
         #{
             health => H,
@@ -218,7 +238,11 @@ resolve_sched(Raw, Env) when is_map(Env) ->
             probe => P,
             probe_max_hourly => M,
             unary_fallback => U,
-            ack_deadline_ms => A
+            ack_deadline_ms => A,
+            zombie_drain => Zd,
+            zombie_window_ms => Zw,
+            zombie_threshold => Zt,
+            pool_watchdog => Pw
         },
         #{
             health => Hs,
@@ -227,7 +251,11 @@ resolve_sched(Raw, Env) when is_map(Env) ->
             probe => Ps,
             probe_max_hourly => Ms,
             unary_fallback => Us,
-            ack_deadline_ms => As
+            ack_deadline_ms => As,
+            zombie_drain => Zds,
+            zombie_window_ms => Zws,
+            zombie_threshold => Zts,
+            pool_watchdog => Pws
         }
     }.
 
@@ -388,6 +416,71 @@ ack_deadline_ms() ->
         _ -> ?ACK_DEADLINE_DEFAULT
     end.
 
+zombie_window_field(Raw, Env) ->
+    case settings_int(Raw, <<"zombie_window_ms">>) of
+        {ok, N} ->
+            {clamp_zombie_window(N), settings};
+        missing ->
+            case maps:get(<<"JANUS_SCHED_ZOMBIE_WINDOW_MS">>, Env, undefined) of
+                undefined ->
+                    {?ZOMBIE_WINDOW_DEFAULT, default};
+                Val ->
+                    case parse_int(Val) of
+                        {ok, N} -> {clamp_zombie_window(N), env};
+                        error -> {?ZOMBIE_WINDOW_DEFAULT, default}
+                    end
+            end
+    end.
+
+zombie_threshold_field(Raw, Env) ->
+    case settings_int(Raw, <<"zombie_threshold">>) of
+        {ok, N} ->
+            {clamp_zombie_threshold(N), settings};
+        missing ->
+            case maps:get(<<"JANUS_SCHED_ZOMBIE_THRESHOLD">>, Env, undefined) of
+                undefined ->
+                    {?ZOMBIE_THRESHOLD_DEFAULT, default};
+                Val ->
+                    case parse_int(Val) of
+                        {ok, N} -> {clamp_zombie_threshold(N), env};
+                        error -> {?ZOMBIE_THRESHOLD_DEFAULT, default}
+                    end
+            end
+    end.
+
+clamp_zombie_window(N) ->
+    max(?ZOMBIE_WINDOW_MIN, min(?ZOMBIE_WINDOW_MAX, N)).
+
+clamp_zombie_threshold(N) ->
+    max(?ZOMBIE_THRESHOLD_MIN, min(?ZOMBIE_THRESHOLD_MAX, N)).
+
+%% @doc Hot readers for zombie auto-drain (pool cast path).
+-spec zombie_drain_enabled() -> boolean().
+zombie_drain_enabled() ->
+    {Vals, _Src} = cached_sched(),
+    maps:get(zombie_drain, Vals, false) =:= true.
+
+-spec zombie_window_ms() -> pos_integer().
+zombie_window_ms() ->
+    {Vals, _Src} = cached_sched(),
+    case maps:get(zombie_window_ms, Vals, ?ZOMBIE_WINDOW_DEFAULT) of
+        N when is_integer(N), N >= ?ZOMBIE_WINDOW_MIN -> N;
+        _ -> ?ZOMBIE_WINDOW_DEFAULT
+    end.
+
+-spec zombie_threshold() -> pos_integer().
+zombie_threshold() ->
+    {Vals, _Src} = cached_sched(),
+    case maps:get(zombie_threshold, Vals, ?ZOMBIE_THRESHOLD_DEFAULT) of
+        N when is_integer(N), N >= ?ZOMBIE_THRESHOLD_MIN -> N;
+        _ -> ?ZOMBIE_THRESHOLD_DEFAULT
+    end.
+
+-spec pool_watchdog_enabled() -> boolean().
+pool_watchdog_enabled() ->
+    {Vals, _Src} = cached_sched(),
+    maps:get(pool_watchdog, Vals, ?POOL_WATCHDOG_DEFAULT) =:= true.
+
 bool_from_env(Env, EnvKey, Default) ->
     case maps:get(EnvKey, Env, undefined) of
         undefined ->
@@ -453,6 +546,10 @@ env_map() ->
         "JANUS_SCHED_PROBE_MAX_HOURLY",
         "JANUS_SCHED_ACK_DEADLINE_MS",
         "JANUS_SCHED_UNARY_FALLBACK",
+        "JANUS_SCHED_ZOMBIE_DRAIN",
+        "JANUS_SCHED_ZOMBIE_WINDOW_MS",
+        "JANUS_SCHED_ZOMBIE_THRESHOLD",
+        "JANUS_SCHED_POOL_WATCHDOG",
         "JANUS_MODEL_SYNC_INTERVAL_SEC",
         "JANUS_FLEET_ENABLED"
     ],
