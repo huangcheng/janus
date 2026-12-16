@@ -242,6 +242,60 @@ def _router_view(
     }
 
 
+def _binding_rate(b: dict[str, Any]) -> float | None:
+    """The rate a row shows: a positive event rate, else the 1m health
+    attempts (they include direct calls), else whatever is known."""
+    if b["rate"] is not None and b["rate"] > 0:
+        return b["rate"]
+    if b["attempts_1m"] is not None and b["attempts_1m"] > 0:
+        return float(b["attempts_1m"])
+    return b["rate"] if b["rate"] is not None else b["attempts_1m"]
+
+
+def _models_view(
+    sample: dict[str, Any],
+    catalog: tuple[dict[str, dict], dict[int, list[dict]], dict[str, str]],
+    health: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Every bound model with its routes, for the Model routing card.
+    Catalog order; the page ranks by rate. Same binding rows as the
+    router view, so ring/health sourcing matches."""
+    models, routes, providers = catalog
+    cool = _route_health(health)
+    out: list[dict[str, Any]] = []
+    for name, model in models.items():
+        bindings: list[dict[str, Any]] = []
+        for route in routes.get(model["id"], []):
+            provider_id = str(route["provider_id"])
+            key = (str(model["id"]), provider_id, route["upstream_model_id"])
+            bindings.append(
+                _binding(
+                    key,
+                    route["upstream_model_id"],
+                    providers.get(provider_id, provider_id),
+                    sample,
+                    cool,
+                    weight=route["weight"],
+                    priority=route["priority"],
+                    enabled=bool(route["enabled"]),
+                )
+            )
+        if not bindings:
+            continue
+        parts = [_binding_rate(b) for b in bindings]
+        rate = None if any(p is None for p in parts) else sum(p or 0.0 for p in parts)
+        out.append(
+            {
+                "name": name,
+                "model_id": model["id"],
+                "enabled": bool(model["enabled"]),
+                "rate": rate,
+                "bindings": bindings,
+            }
+        )
+    return out
+
+
 def _fleet_view(
     sched: dict[str, Any], rates: dict[str, float | None], providers: dict[str, str]
 ) -> dict[str, Any]:
@@ -486,6 +540,7 @@ async def flow_snapshot(user: dict = Depends(require_auth)):
         "stored_enabled": stored,
         "sched_error": None if sched.get("ok") else sched.get("error"),
         "router": _router_view(stats["auto"], rates, sample, catalog, health),
+        "models": _models_view(sample, catalog, health),
         "fleet": _fleet_view(sched_body, rates, catalog[2]),
         "agents": _agents_view(sample, labels),
         "recent": [

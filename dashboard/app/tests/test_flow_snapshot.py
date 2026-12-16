@@ -488,3 +488,67 @@ async def test_the_knob_reads_back_stored_or_default(world: _World):
     }
     world.stored = json.dumps({"enabled": True})
     assert await flow.get_flow_settings(user={}) == {"source": "db", "config": {"enabled": True}}
+
+
+@pytest.mark.asyncio
+async def test_the_snapshot_lists_every_bound_model_with_health_rates(world: _World):
+    snap = await flow.flow_snapshot(user={})
+    entries = snap["models"]
+    assert [m["name"] for m in entries] == ["model-a", "model-b", "model-c"]
+    a = entries[0]
+    assert a["model_id"] == 7 and a["enabled"] is True
+    assert [(b["provider"], b["upstream"]) for b in a["bindings"]] == [
+        ("prov-a", "upstream-a"),
+        ("prov-b", None),
+    ]
+    # Ring off: rates come from /stats/health, same rows as the router card.
+    assert a["bindings"][0]["source"] == "health"
+    assert a["bindings"][0]["attempts_1m"] == 20 and a["bindings"][0]["degraded"] is True
+    assert a["bindings"][1]["enabled"] is False
+    # model-a's second route has no health rows, so the model total is an
+    # honest null even though one binding is busy (totals-null-if-any-part-null).
+    assert a["rate"] is None
+    # No health rows for these routes: honest nulls, not zeros.
+    assert entries[1]["rate"] is None and entries[1]["bindings"][0]["rate"] is None
+
+
+@pytest.mark.asyncio
+async def test_with_the_ring_on_direct_picks_feed_the_model_view(world: _World):
+    world.stats = {**_stats(), "flow": {"enabled": True, "capacity": 4000, "next_idx": 4}}
+    world.ring = [_ring_page([_pick(1, "3"), _pick(2, "3"), _pick(3, "5", requested="model-a")])]
+    snap = await flow.flow_snapshot(user={})
+    a = next(m for m in snap["models"] if m["name"] == "model-a")
+    assert a["bindings"][0]["source"] == "events"
+    # 3 picks of binding (7, 3, upstream-a) over 20 covered seconds = 9/min;
+    # the second binding is a covered zero, so the total is 9.
+    assert a["bindings"][0]["rate"] == pytest.approx(9.0)
+    assert a["bindings"][1]["rate"] == pytest.approx(0.0)
+    assert a["rate"] == pytest.approx(9.0)
+
+
+@pytest.mark.asyncio
+async def test_no_routes_means_an_empty_model_view(world: _World, monkeypatch: pytest.MonkeyPatch):
+    async def fetch(sql: str, *args: Any) -> list[dict]:
+        if "FROM model_routes" in sql:
+            return []
+        return await world.fetch(sql, *args)
+
+    monkeypatch.setattr(flow.database, "fetch", fetch)
+    snap = await flow.flow_snapshot(user={})
+    assert snap["models"] == []
+
+
+@pytest.mark.asyncio
+async def test_ring_rates_count_direct_picks_of_every_model(world: _World):
+    """The ring's binding buckets must count direct calls too: the Model
+    routing card rates a directly-called model from events, and the
+    router card's displayBindingRate prefers a positive event rate — a
+    buckets set fed only resolutions would under-report a tier member
+    that also takes direct traffic."""
+    world.stats = {**_stats(), "flow": {"enabled": True, "capacity": 4000, "next_idx": 4}}
+    world.ring = [_ring_page([_pick(1, "3"), _pick(2, "3"), _pick(3, "5", requested="model-a")])]
+    snap = await flow.flow_snapshot(user={})
+    a = next(m for m in snap["models"] if m["name"] == "model-a")
+    # 3 picks of binding (7, 3, upstream-a) over 20 covered seconds = 9/min,
+    # whether the request named janus-auto or model-a directly.
+    assert a["bindings"][0]["rate"] == pytest.approx(9.0)

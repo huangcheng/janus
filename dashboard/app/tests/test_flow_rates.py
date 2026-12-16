@@ -129,20 +129,27 @@ def test_a_second_sample_in_the_same_instant_replaces_the_first():
 # --- binding buckets -----------------------------------------------------
 
 
-def test_only_the_virtual_models_attempts_are_resolutions():
+def test_binding_buckets_count_direct_picks_but_only_resolutions_are_routed():
     buckets: dict = {}
+    agents: dict = {}
     kept = flow_tail.fold(
         buckets,
         [
-            _event(1, NOW_MS - 1000),
-            _event(2, NOW_MS - 500, requested="gpt-5", tier=None, decided=None),
+            _event(1, NOW_MS - 1000, key_id="3"),
+            _event(2, NOW_MS - 500, key_id="5", requested="gpt-5", tier=None, decided=None),
         ],
         NOW_MS,
         "janus-auto",
+        agents,
     )
-    # The direct call still feeds the recent list — the fleet graph shows it.
+    # The direct call feeds the recent list and the binding buckets — a
+    # binding's rate is the traffic it served, whatever name was asked for.
     assert [ev["idx"] for ev in kept] == [1, 2]
-    assert list(buckets.values()) == [{KEY: 1}]
+    # Both picks land in the same second bucket (NOW_MS is second-aligned).
+    sec = NOW_MS // 1000 - 1
+    assert buckets == {sec: {KEY: 2}}
+    # Only the resolutions-only agent scope keeps the by_resolution rule.
+    assert agents[sec] == {("any", "3"): 1, ("routed", "3"): 1, ("any", "5"): 1}
 
 
 def test_stale_and_future_events_never_enter_a_window():
@@ -479,13 +486,14 @@ async def test_a_pick_is_rated_per_calling_token(monkeypatch):
     try:
         out = await _sample(13, ring)
         # 20 s covered. Key 3 resolved twice; key 5 called a model directly,
-        # which the fleet served and the auto router never saw.
+        # which the fleet served and the auto router never saw. The binding
+        # buckets count all three picks: the route served them either way.
         assert out["agents"] == {
             ("any", "3"): pytest.approx(6.0),
             ("routed", "3"): pytest.approx(6.0),
             ("any", "5"): pytest.approx(3.0),
         }
-        assert out["bindings"] == {KEY: pytest.approx(6.0)}
+        assert out["bindings"] == {KEY: pytest.approx(9.0)}
     finally:
         flow_tail.forget_node(13)
 

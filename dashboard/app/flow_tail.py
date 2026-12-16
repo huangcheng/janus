@@ -79,9 +79,12 @@ def fold(
 ) -> list[dict[str, Any]]:
     """Add a drained page to the binding buckets.
 
-    Only attempts for the auto-router's virtual name are resolutions — a
-    direct call to a real model is not (the usage page's by_resolution
-    rule). Returns the events young enough to enter a window, oldest first;
+    Binding buckets count EVERY pick, direct calls included: a binding's
+    rate is the traffic it served, whatever name the request carried (the
+    Model routing card rates direct calls from these). Only the `routed`
+    agent scope keeps the resolutions-only rule — a direct call to a real
+    model is not a resolution (the usage page's by_resolution rule).
+    Returns the events young enough to enter a window, oldest first;
     those feed the recent list whatever they requested.
 
     `agents`, when given, is a second family of buckets keyed by the
@@ -103,12 +106,10 @@ def fold(
             any_key = ("any", ev.get("key_id"))
             table = agents.setdefault(ts // 1000, {})
             table[any_key] = table.get(any_key, 0) + 1
-        if virtual is None or ev.get("requested") != virtual:
-            continue
         key = (ev.get("model_id"), ev.get("provider_id"), ev.get("upstream"))
         table = buckets.setdefault(ts // 1000, {})
         table[key] = table.get(key, 0) + 1
-        if agents is not None:
+        if agents is not None and (virtual is None or ev.get("requested") == virtual):
             routed_key = ("routed", ev.get("key_id"))
             table = agents[ts // 1000]
             table[routed_key] = table.get(routed_key, 0) + 1
