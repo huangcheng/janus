@@ -100,7 +100,9 @@ render(Req) ->
                 {lb_routes_cooling, gauge_val(fun janus_lb:cooling_count/0, 0, lb_cooling), #{}},
                 {usage_writer_buffered_rows, Buffered, #{}},
                 {uptime_seconds, WallMs div 1000, #{}},
-                {workers_available, workers_available_gauge(), #{}},
+                %% Prefer the sched_stats snapshot already scraped into
+                %% SchedGauges (no second available/0 call that can wedge).
+                {workers_available, workers_available_from_sched(SchedGauges), #{}},
                 {build_info, 1, #{
                     <<"version">> => Version,
                     <<"commit">> => janus_build:sha(),
@@ -622,28 +624,16 @@ gauge_val(Fun, Default, What) ->
         _ -> Default
     end.
 
-%% Master: live hello'd non-draining pool size. Worker / absent role or
-%% pool → 0 (no gen_server:call, no scrape warning spam).
-workers_available_gauge() ->
-    case safe_role() of
-        master ->
-            case whereis(janus_worker_pool) of
-                undefined ->
-                    0;
-                _ ->
-                    gauge_val(fun janus_worker_pool:available/0, 0, workers_available)
-            end;
-        _ ->
-            0
-    end.
-
-safe_role() ->
-    try
-        janus_role:get()
-    catch
-        error:_ ->
-            undefined
-    end.
+%% Master: reuse `sched_workers_available` from the single sched_stats
+%% scrape (pool_gauges). Never call available/0 here — that path used
+%% to wedge Prometheus when the pool mailbox stalled.
+workers_available_from_sched(SchedGauges) when is_list(SchedGauges) ->
+    case lists:keyfind(sched_workers_available, 1, SchedGauges) of
+        {sched_workers_available, N, _} when is_integer(N), N >= 0 -> N;
+        _ -> 0
+    end;
+workers_available_from_sched(_) ->
+    0.
 
 bool01(true) -> 1;
 bool01(1) -> 1;

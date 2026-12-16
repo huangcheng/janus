@@ -126,6 +126,24 @@ master_worker_pool_children() ->
                     type => worker,
                     modules => [janus_worker_pool]
                 }
+            ] ++ pool_watchdog_children();
+        {error, _} ->
+            []
+    end.
+
+%% Always present on master; inert unless sched.pool_watchdog is on.
+pool_watchdog_children() ->
+    case code:ensure_loaded(janus_worker_pool_watchdog) of
+        {module, janus_worker_pool_watchdog} ->
+            [
+                #{
+                    id => janus_worker_pool_watchdog,
+                    start => {janus_worker_pool_watchdog, start_link, []},
+                    restart => permanent,
+                    shutdown => 5000,
+                    type => worker,
+                    modules => [janus_worker_pool_watchdog]
+                }
             ];
         {error, _} ->
             []

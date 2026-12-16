@@ -186,6 +186,9 @@
 %% Knob flags: boot-time env read ONCE into persistent_term (spec Part
 %% C — restart to change). GEO/PROBE knobs live in `janus_geo`.
 -define(PT_KNOBS, {janus_worker_pool, sched_knobs}).
+%% Release canary: bump release_barrier_timeout when the pool mailbox is
+%% already this deep (rtt/ttfb casts may land after caller-side take).
+-define(RELEASE_BARRIER_QUEUE_WARN, 100).
 
 -define(FLUSH_MS, 250).
 -define(TICK_MS, 30_000).
@@ -742,9 +745,26 @@ sched_snapshot_gen() ->
         _:_ -> 0
     end.
 
+%% @doc Count of hello'd non-draining members. Bounded call (1 s) with
+%% ETS degrade — never `infinity`, so a wedged pool cannot stall scrapes
+%% or ops probes forever (mirrors {@link sched_stats/0}).
 -spec available() -> non_neg_integer().
 available() ->
-    gen_server:call(?SERVER, available).
+    try
+        gen_server:call(?SERVER, available, 1000)
+    catch
+        _:_ ->
+            degraded_available()
+    end.
+
+%% Public `sched_workers` rows: `{Node, Draining}` — missing row means
+%% refuse (safe). Count only explicitly non-draining members.
+degraded_available() ->
+    try
+        length([N || {N, false} <- ets:tab2list(?WORKERS)])
+    catch
+        _:_ -> 0
+    end.
 
 -spec undrain(node()) -> ok.
 undrain(Node) when is_atom(Node) ->
@@ -803,40 +823,43 @@ note_inflight(Node, Delta) when is_atom(Node), (Delta =:= 1 orelse Delta =:= -1)
 %% COMPLETION POKE `{sched, 2, {touched, Node}}` marks the snapshot
 %% dirty so the <= 250 ms flush re-evaluates drain-idle arming (A.2).
 %% Runs in the CALLER's process — the BOOKKEEPING never enters the
-%% gen_server mailbox. The one cheap call below is an ORDERING
-%% BARRIER, not bookkeeping: the session's earlier {rtt,...}/
-%% {ttfb,...} casts ride the same sender-to-receiver FIFO as this
-%% call, so draining it guarantees the ingest handlers still see the
-%% tracked row (v2's "rtt always precedes its release" FIFO note —
-%% v2.1's take is immediate, the casts are not; without the barrier
-%% the health/rtt feeds would be silently lost whenever the pool is
-%% merely busy). A dead/stuck pool proceeds (its casts were dropped
-%% with it; the tables are public — the decrement stays correct).
+%% gen_server mailbox.
+%%
+%% Ordering note: the former sync `call(available, 5000)` barrier was
+%% removed so a wedged pool cannot stall every completion. Under deep
+%% mailbox pressure earlier `{rtt,...}`/`{ttfb,...}` casts may land
+%% after take and be dropped — `release_barrier_timeout` still bumps
+%% as a canary when the pool queue is already deep.
 %%
 %% Worker-capacity-override spec Part 2: release also clears any
 %% suspect entry (via take_and_maybe_decrement/1) — the SINGLE-OWNER
 %% rule prevents double-decrement of the suspect counter.
 -spec release(binary()) -> ok.
 release(JobRef) when is_binary(JobRef) ->
-    %% Barrier timeout = the pool was too busy to drain the FIFO in
-    %% 5 s: the earlier {rtt,...}/{ttfb,...} casts may land after
-    %% this take and be dropped — COUNTED, never silent (ocr).
-    try gen_server:call(?SERVER, available, 5000) of
-        _Available ->
-            ok
-    catch
-        _:_ ->
-            %% Barrier timeout/death: the earlier {rtt,...}/{ttfb,...}
-            %% casts may land after this take and be dropped —
-            %% COUNTED, never silent (ocr review).
-            _ = bump(release_barrier_timeout)
-    end,
+    maybe_bump_release_barrier_canary(),
     case take_and_maybe_decrement(JobRef) of
         {taken, Node, _Decremented} ->
             _ = (catch gen_server:cast(?SERVER, {sched, 2, {touched, Node}})),
             ok;
         none ->
             ok
+    end.
+
+%% Canary: deep pool mailbox ⇒ prior rtt/ttfb casts may reorder past
+%% take. Keeps `release_barrier_timeout` meaningful after dropping the
+%% sync barrier call.
+maybe_bump_release_barrier_canary() ->
+    case whereis(?SERVER) of
+        undefined ->
+            ok;
+        Pid ->
+            case process_info(Pid, message_queue_len) of
+                {message_queue_len, N} when is_integer(N), N >= ?RELEASE_BARRIER_QUEUE_WARN ->
+                    _ = bump(release_barrier_timeout),
+                    ok;
+                _ ->
+                    ok
+            end
     end.
 
 %% @doc Client-side dispatch-local reason emission (Task C, spec Part
