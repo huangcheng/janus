@@ -525,3 +525,23 @@ async def test_the_ring_off_yields_no_tokens(monkeypatch):
         assert out["agents"] == {}
     finally:
         flow_tail.forget_node(14)
+
+
+def test_a_pick_without_a_binding_identity_never_enters_the_buckets():
+    """A malformed or pre-binding event (no model/provider ids) must not
+    create a phantom ('None', 'None', None) binding row: the Model routing
+    card lists every key the buckets hold, and a null-id row would render
+    as a ghost binding no catalog route backs."""
+    buckets: dict = {}
+    kept = flow_tail.fold(
+        buckets,
+        [
+            _event(1, NOW_MS - 1000),
+            _event(2, NOW_MS - 500, model_id=None, provider_id=None, upstream=None),
+        ],
+        NOW_MS,
+        "janus-auto",
+    )
+    assert [ev["idx"] for ev in kept] == [1, 2]  # recent list keeps both
+    sec = NOW_MS // 1000 - 1
+    assert buckets == {sec: {KEY: 1}}

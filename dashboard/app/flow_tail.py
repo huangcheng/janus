@@ -107,8 +107,12 @@ def fold(
             table = agents.setdefault(ts // 1000, {})
             table[any_key] = table.get(any_key, 0) + 1
         key = (ev.get("model_id"), ev.get("provider_id"), ev.get("upstream"))
-        table = buckets.setdefault(ts // 1000, {})
-        table[key] = table.get(key, 0) + 1
+        # A pick without a binding identity (a malformed or pre-binding
+        # event) still feeds the recent list, but must not create a phantom
+        # null-id binding the Model routing card would list.
+        if key[0] is not None and key[1] is not None:
+            table = buckets.setdefault(ts // 1000, {})
+            table[key] = table.get(key, 0) + 1
         if agents is not None and (virtual is None or ev.get("requested") == virtual):
             routed_key = ("routed", ev.get("key_id"))
             table = agents[ts // 1000]
