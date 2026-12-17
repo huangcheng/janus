@@ -24,6 +24,7 @@ import { notifyDeferredSurgery, notifyDeferredSurgeryMany } from "@/lib/cascade"
 import { EmptyState, ErrorFlash, IconAction, Layout, Loading } from "../components"
 import { ComboboxSingle } from "../components/combobox"
 import { Pagination, useClientPagination } from "../components/pagination"
+import { RecentPicksCard } from "../components/recent-picks"
 import {
   AlertDialog,
   AlertDialogAction,
@@ -1115,6 +1116,8 @@ export function RouterPage() {
           reload={() => api("/settings/auto-router").then(applyAutoResponse).catch(() => {})}
         />
       )}
+
+      <RecentPicksCard />
 
       {confirmUnbind && (
         <AlertDialog open onOpenChange={(o) => !o && setConfirmUnbind(false)}>

@@ -64,6 +64,40 @@ test("an empty catalog hides the graph; missing rates stay unknown", () => {
   assert.equal(graph.groups[0].targets[1].rateText, "—")
 })
 
+test("auto graph points into the Auto router box before serving bindings", () => {
+  const a = model(1, "a", [4, 1])
+  const b = model(2, "b", [2])
+  const graph = routerCard(
+    {
+      model: "janus-auto",
+      enabled: true,
+      routable: true,
+      members: [
+        { ...a, tier: "fast" },
+        { ...b, tier: "big" },
+      ],
+      tiers: { fast: ["a"], big: ["b"] },
+      refused_rates: {},
+      zone_rates: {},
+    },
+    { ringOn: true },
+  )
+  assert.equal(graph.hub.label, "janus-auto")
+  assert.equal(graph.router.key, "router")
+  assert.equal(graph.router.label, "Auto router")
+  assert.equal(graph.router.rate, 7)
+  const inbound = graph.links.find((link) => link.to === "router")
+  assert.deepEqual(inbound, { from: "hub", to: "router", rate: 7, tone: "ok" })
+  const serving = graph.links.filter((link) => link.from === "router")
+  assert.equal(serving.length, graph.targets.length)
+  assert.ok(serving.every((link) => link.requested === "janus-auto"))
+  const incoming = new Map(graph.links.map((link) => [link.to, link]))
+  for (const target of graph.targets) {
+    assert.equal(incoming.get(target.key).from, "router")
+    assert.equal(incoming.get("router").from, "hub")
+  }
+})
+
 test("direct and auto picks sharing an upstream travel only their own links", () => {
   const a = model(1, "a", [4])
   const b = model(2, "b", [2])
@@ -91,5 +125,10 @@ test("direct and auto picks sharing an upstream travel only their own links", ()
     const binding = incoming.get(pulse.target)
     assert.equal(incoming.get(binding.from).from, "hub")
   }
-  assert.deepEqual(routerPulses(router.links, events, 2000).map((p) => p.id), ["boot:2"])
+  const auto = routerPulses(router.links, events, 2000)
+  assert.deepEqual(auto.map((p) => p.id), ["boot:2"])
+  const autoIncoming = new Map(router.links.map((link) => [link.to, link]))
+  const binding = autoIncoming.get(auto[0].target)
+  assert.equal(binding.from, "router")
+  assert.equal(autoIncoming.get(binding.from).from, "hub")
 })

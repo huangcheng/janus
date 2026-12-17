@@ -1,31 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { GitBranch, LoaderCircle, Pause, Play, Server } from "lucide-react"
+import { LoaderCircle, Pause, Play, Server } from "lucide-react"
 import { Link } from "@tanstack/react-router"
 import { toast } from "sonner"
 import { api } from "../api"
 import { EmptyState, ErrorFlash, Layout } from "../components"
-import { FlowCard, ModelRoutingCard } from "../components/flow-card"
-import { Pagination, useClientPagination } from "../components/pagination"
+import { AutoRoutingCard, FlowCard, ModelRoutingCard } from "../components/flow-card"
 import { Alert } from "@/components/ui/alert"
-import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Skeleton } from "@/components/ui/skeleton"
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table"
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { cn } from "@/lib/utils"
 import {
   PULSE_CAP,
@@ -34,7 +18,6 @@ import {
   freshEvents,
   modelRouteCard,
   newSeen,
-  pickRows,
   routerCard,
   routerPulses,
   type FlowEvent,
@@ -42,27 +25,19 @@ import {
 } from "@/lib/flow-model"
 
 /**
- * Flow page: three live graphs of where requests go — which binding the
- * auto router serves, how each bound model fans out to its bindings,
- * and which node the master picks.
- *
- * Rates are per-minute averages over a rolling window that the dashboard
- * computes from the gateway's counters / route health, so they exist on
- * any gateway image. With the per-pick ring on, the page polls faster,
- * draws one pulse per recorded pick along its route, and lists calling
- * tokens in Recent picks.
+ * Flow page: one tab per live graph — auto-router resolution, model
+ * routing, and fleet dispatch. Rates are per-minute averages over a
+ * rolling window. With the per-pick ring on, the page polls faster and
+ * draws one pulse per recorded pick; calling tokens live on Router.
  */
 
-/** The page polls faster with the ring on: a pulse goes stale in seconds,
- * while a 30 s average does not. */
 const POLL_RING_ON_MS = 2000
 const POLL_RING_OFF_MS = 5000
-/** The dashboard quotes no rate until this many seconds are covered. */
 const WARMUP_SEC = 5
-/** Recent picks page size. The API already caps the ring window at 40. */
-const PICKS_PAGE_SIZE = 20
 
 const NO_FRESH: { events: FlowEvent[]; capped: boolean } = { events: [], capped: false }
+
+type FlowTab = "auto" | "models" | "fleet"
 
 function clock(ms: number): string {
   const d = new Date(ms)
@@ -87,7 +62,7 @@ export function Flow() {
   const [updatedAt, setUpdatedAt] = useState<number | null>(null)
   const [fresh, setFresh] = useState(NO_FRESH)
   const [knobBusy, setKnobBusy] = useState(false)
-  const [picksPage, setPicksPage] = useState(1)
+  const [tab, setTab] = useState<FlowTab>("auto")
   const snapRef = useRef<FlowSnapshot | null>(null)
   const seen = useRef(newSeen())
   const gen = useRef(0)
@@ -107,8 +82,6 @@ export function Flow() {
       setUpdatedAt(Date.now())
       setError("")
     } catch (e) {
-      // Keep the last good snapshot on screen, labelled stale by its
-      // timestamp: a failed poll must not blank the page.
       if (myGen === gen.current) setError(e instanceof Error ? e.message : String(e))
     } finally {
       busy.current = false
@@ -120,14 +93,12 @@ export function Flow() {
     let cancelled = false
     let timer: ReturnType<typeof setTimeout> | undefined
     const tick = async () => {
-      // A hidden tab has nobody watching it: skip the request, look again soon.
       if (!document.hidden) await refresh()
       if (cancelled) return
       timer = setTimeout(tick, snapRef.current?.ring ? POLL_RING_ON_MS : POLL_RING_OFF_MS)
     }
     const onVisible = () => {
       if (document.visibilityState !== "visible") return
-      // Whatever arrived while hidden is history, not something happening now.
       seen.current.primed = false
       if (timer) clearTimeout(timer)
       void tick()
@@ -147,7 +118,6 @@ export function Flow() {
       setLive(false)
       return
     }
-    // Same rule as for a hidden tab: do not replay what arrived while paused.
     seen.current.primed = false
     setFresh(NO_FRESH)
     setLive(true)
@@ -157,8 +127,6 @@ export function Flow() {
     setKnobBusy(true)
     try {
       await api("/flow/settings", { method: "PUT", body: { enabled } })
-      // The gateway re-reads its settings on its own 2 s poll; the next
-      // snapshots report the ring once it has picked the row up.
       if (!live) await refresh()
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e))
@@ -168,9 +136,6 @@ export function Flow() {
   }
 
   const ringOn = !!snap?.ring
-  useEffect(() => {
-    if (!ringOn) setPicksPage(1)
-  }, [ringOn])
   const intervalMs = ringOn ? POLL_RING_ON_MS : POLL_RING_OFF_MS
   const windowSec = snap?.window_sec ?? 30
   const router = useMemo(
@@ -199,13 +164,6 @@ export function Flow() {
       modelRoute && showPulses ? routerPulses(modelRoute.links, fresh.events, intervalMs) : [],
     [modelRoute, showPulses, fresh, intervalMs],
   )
-  const rows = useMemo(() => (snap ? pickRows(snap) : []), [snap])
-  const {
-    slice: shownRows,
-    pageCount: picksPageCount,
-    page: safePicksPage,
-    total: picksTotal,
-  } = useClientPagination(rows, PICKS_PAGE_SIZE, picksPage)
   const notices = useMemo(() => {
     const out: string[] = []
     if (!snap || !snap.available) return out
@@ -216,7 +174,9 @@ export function Flow() {
       )
     }
     if (fresh.capped) {
-      out.push(`More than ${PULSE_CAP} picks between two refreshes; the links aggregate them.`)
+      out.push(
+        `More than ${PULSE_CAP} picks arrived since the last poll; pulses for this window were skipped.`,
+      )
     }
     if (snap.ring_error) out.push(`Per-pick events: ${snap.ring_error}`)
     if (snap.sched_error) out.push(`Fleet numbers: ${snap.sched_error}`)
@@ -224,10 +184,23 @@ export function Flow() {
   }, [snap, fresh.capped, windowSec])
   const knobWaiting = snap ? (snap.stored_enabled === true) !== ringOn : false
 
+  const defaultTab = useMemo<FlowTab>(() => {
+    if (router) return "auto"
+    if (modelRoute) return "models"
+    if (fleet) return "fleet"
+    return "auto"
+  }, [router, modelRoute, fleet])
+
+  useEffect(() => {
+    if (tab === "auto" && !router && defaultTab !== "auto") setTab(defaultTab)
+    if (tab === "models" && !modelRoute && defaultTab !== "models") setTab(defaultTab)
+    if (tab === "fleet" && !fleet && defaultTab !== "fleet") setTab(defaultTab)
+  }, [tab, router, modelRoute, fleet, defaultTab])
+
   return (
     <Layout
       title="Flow"
-      description="Where requests go as they happen: which binding and which node take each job. Record every pick to list calling tokens below."
+      description="Where requests go as they happen: which binding and which node take each job. Record every pick to animate routes; calling tokens are listed on Router."
       actions={
         <Button size="sm" variant="outline" onClick={toggleLive} aria-pressed={!live}>
           {live ? <Pause /> : <Play />}
@@ -237,12 +210,7 @@ export function Flow() {
     >
       <div className="flex flex-col gap-4">
         {error && <ErrorFlash message={error} />}
-        {!snap && !error && (
-          <>
-            <CardSkeleton />
-            <CardSkeleton />
-          </>
-        )}
+        {!snap && !error && <CardSkeleton />}
         {snap && !snap.available && snap.reason === "no_healthy_master" && (
           <EmptyState
             title="No healthy master gateway"
@@ -294,8 +262,8 @@ export function Flow() {
                   knobWaiting
                     ? "Waiting for the gateway to pick the setting up (it re-reads settings every 2 s)."
                     : ringOn
-                      ? `Recording the last ${snap.ring?.capacity ?? 4000} picks.`
-                      : "Off by default. On, each pick records token, tier, binding, and node."
+                      ? `Recording the last ${snap.ring?.capacity ?? 4000} picks. Tokens are listed on Router.`
+                      : "Off by default. On, each pick animates on these graphs; tokens are listed on Router."
                 }
               >
                 <Checkbox
@@ -345,140 +313,53 @@ export function Flow() {
                 idle — nothing in the window
               </span>
             </p>
-            {router && (
-              <FlowCard
-                model={router}
-                pulses={routerPulseList}
-                paused={!live}
-                icon={<GitBranch className="size-4" />}
-              />
-            )}
-            {modelRoute && (
-              <ModelRoutingCard model={modelRoute} pulses={modelPulseList} paused={!live} />
-            )}
-            {fleet && (
-              <FlowCard
-                model={fleet}
-                pulses={fleetPulseList}
-                paused={!live}
-                icon={<Server className="size-4" />}
-              />
-            )}
-            {ringOn && (
-              <Card>
-                <CardHeader className="border-b">
-                  <div className="flex flex-wrap items-baseline justify-between gap-2">
-                    <CardTitle>Recent picks</CardTitle>
-                    <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                      {picksTotal === 0
-                        ? "0"
-                        : `${(safePicksPage - 1) * PICKS_PAGE_SIZE + 1}–${Math.min(
-                            safePicksPage * PICKS_PAGE_SIZE,
-                            picksTotal,
-                          )} of ${picksTotal}`}
-                    </span>
-                  </div>
-                  <CardDescription>
-                    Newest first, {PICKS_PAGE_SIZE} per page (API keeps at most 40). Tokens by
-                    public prefix and comment only — never the key. Binding opens Router; node
-                    opens Nodes.
-                  </CardDescription>
-                </CardHeader>
-                <CardContent className="px-0 pt-0">
-                  {picksTotal === 0 ? (
-                    <p className="px-4 py-6 text-sm text-muted-foreground">No picks recorded yet.</p>
-                  ) : (
-                    <>
-                      <div className="overflow-x-auto">
-                        <Table flush className="min-w-[36rem] table-fixed">
-                          <TableHeader>
-                            <TableRow>
-                              <TableHead className="w-[7.5rem]">Time</TableHead>
-                              <TableHead className="w-[9rem]">Token</TableHead>
-                              <TableHead className="w-[5.5rem]">Origin</TableHead>
-                              <TableHead>Binding</TableHead>
-                              <TableHead className="w-[7rem]">Node</TableHead>
-                              <TableHead className="w-[5.5rem]" />
-                            </TableRow>
-                          </TableHeader>
-                          <TableBody>
-                            {shownRows.map((row) => (
-                              <TableRow key={row.id} title={row.detail ?? undefined}>
-                                <TableCell className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                                  {row.time}
-                                </TableCell>
-                                <TableCell className="max-w-0">
-                                  <div className="flex min-w-0 flex-col gap-0.5">
-                                    <Link
-                                      to="/keys"
-                                      className="truncate font-mono text-xs text-link hover:underline"
-                                      title={row.token}
-                                    >
-                                      {row.token}
-                                    </Link>
-                                    {row.comment && (
-                                      <span
-                                        className="truncate text-[11px] text-muted-foreground"
-                                        title={row.comment}
-                                      >
-                                        {row.comment}
-                                      </span>
-                                    )}
-                                  </div>
-                                </TableCell>
-                                <TableCell>
-                                  {row.routed ? (
-                                    <span className="font-mono text-xs text-muted-foreground">
-                                      {row.origin}
-                                    </span>
-                                  ) : (
-                                    <Badge variant="outline" className="font-normal">
-                                      direct
-                                    </Badge>
-                                  )}
-                                </TableCell>
-                                <TableCell className="max-w-0 truncate font-mono text-xs">
-                                  <Link
-                                    to="/router"
-                                    className="text-link hover:underline"
-                                    title={row.binding}
-                                  >
-                                    {row.binding}
-                                  </Link>
-                                </TableCell>
-                                <TableCell className="max-w-0 truncate font-mono text-xs">
-                                  <Link
-                                    to="/nodes"
-                                    className="text-link hover:underline"
-                                    title={row.node}
-                                  >
-                                    {row.node}
-                                  </Link>
-                                </TableCell>
-                                <TableCell>
-                                  {row.note && (
-                                    <Badge variant="warning" className="font-normal">
-                                      {row.note}
-                                    </Badge>
-                                  )}
-                                </TableCell>
-                              </TableRow>
-                            ))}
-                          </TableBody>
-                        </Table>
-                      </div>
-                      <Pagination
-                        page={safePicksPage}
-                        pageCount={picksPageCount}
-                        total={picksTotal}
-                        pageSize={PICKS_PAGE_SIZE}
-                        onPageChange={setPicksPage}
-                      />
-                    </>
-                  )}
-                </CardContent>
-              </Card>
-            )}
+            <Tabs
+              value={tab}
+              onValueChange={(value) => setTab(value as FlowTab)}
+              className="gap-3"
+            >
+              <TabsList aria-label="Flow graphs">
+                <TabsTrigger value="auto" disabled={!router}>
+                  Auto-router
+                </TabsTrigger>
+                <TabsTrigger value="models" disabled={!modelRoute}>
+                  Model routing
+                </TabsTrigger>
+                <TabsTrigger value="fleet" disabled={!fleet}>
+                  Fleet
+                </TabsTrigger>
+              </TabsList>
+              <TabsContent value="auto">
+                {router ? (
+                  <AutoRoutingCard model={router} pulses={routerPulseList} paused={!live} />
+                ) : (
+                  <p className="text-sm text-muted-foreground">Auto-router graph is unavailable.</p>
+                )}
+              </TabsContent>
+              <TabsContent value="models">
+                {modelRoute ? (
+                  <ModelRoutingCard
+                    model={modelRoute}
+                    pulses={modelPulseList}
+                    paused={!live}
+                  />
+                ) : (
+                  <p className="text-sm text-muted-foreground">No bound models to graph.</p>
+                )}
+              </TabsContent>
+              <TabsContent value="fleet">
+                {fleet ? (
+                  <FlowCard
+                    model={fleet}
+                    pulses={fleetPulseList}
+                    paused={!live}
+                    icon={<Server className="size-4" />}
+                  />
+                ) : (
+                  <p className="text-sm text-muted-foreground">Fleet graph is unavailable.</p>
+                )}
+              </TabsContent>
+            </Tabs>
           </>
         )}
       </div>

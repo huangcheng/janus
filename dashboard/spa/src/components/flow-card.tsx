@@ -8,7 +8,7 @@ import {
   useState,
   type ReactNode,
 } from "react"
-import { Network, Waypoints } from "lucide-react"
+import { GitBranch, Network, Waypoints } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { Badge } from "@/components/ui/badge"
 import {
@@ -22,7 +22,7 @@ import {
 import { FlowLinks, type Anchor } from "@/components/flow-links"
 import {
   fmtPerMinute,
-  linksFrom,
+  type AutoRouteGraph,
   type FlowCardModel,
   type FlowLink,
   type FlowNode,
@@ -34,7 +34,7 @@ import {
 /**
  * Flow cards: hubs on the left fan out to destinations on the right.
  * Chips and rows are ordinary HTML; only the links are SVG. Callers are
- * not drawn here — they belong in Recent picks when the ring is on.
+ * not drawn here — they live in Recent picks on the Router page.
  *
  * Below the wide breakpoint the columns stack and no link is drawn, so
  * the card fits a narrow viewport without horizontal scroll.
@@ -153,27 +153,6 @@ function ColumnHead({ title, rate }: { title: string; rate?: FlowNode["rate"] })
   )
 }
 
-function MoreToggle({
-  label,
-  expanded,
-  onToggle,
-}: {
-  label: string
-  expanded: boolean
-  onToggle: () => void
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onToggle}
-      className="self-start rounded-md px-1 py-0.5 text-left text-[11px] text-link transition-colors hover:bg-muted/60"
-      aria-expanded={expanded}
-    >
-      {expanded ? "Show less" : label}
-    </button>
-  )
-}
-
 function TargetRow({ node, dashed }: { node: FlowNode; dashed?: boolean }) {
   const idle = !node.rate
   return (
@@ -263,6 +242,116 @@ function ModelBranch({ group }: { group: ModelRouteGraph["groups"][number] }) {
   )
 }
 
+/** Virtual model → Auto router box → bindings. The inbound arrow lands on
+ * the Auto router; serving rows fan out from there. */
+function AutoRoutingCardImpl({
+  model,
+  pulses,
+  paused,
+}: {
+  model: AutoRouteGraph
+  pulses: Pulse[]
+  paused: boolean
+}) {
+  const body = useRef<HTMLDivElement>(null)
+  const anchors = useAnchors(body, model.links)
+
+  return (
+    <Card className="w-full overflow-hidden">
+      <CardHeader className="border-b">
+        <CardTitle className="flex flex-wrap items-center gap-2">
+          {model.title}
+          {model.badges.map((badge) => (
+            <Badge
+              key={badge.label}
+              variant={badge.tone === "accent" ? "outline" : BADGE[badge.tone]}
+              className="font-normal"
+            >
+              {badge.label}
+            </Badge>
+          ))}
+        </CardTitle>
+        <CardDescription>{model.description}</CardDescription>
+        {model.meter && (
+          <CardAction>
+            <Meter meter={model.meter} />
+          </CardAction>
+        )}
+      </CardHeader>
+      <CardContent className="pt-4">
+        {model.empty ? (
+          <p className="text-sm text-muted-foreground">{model.empty}</p>
+        ) : (
+          <div
+            ref={body}
+            className="relative grid grid-cols-1 gap-y-4 lg:grid-cols-[6rem_minmax(0,2fr)_minmax(0,4fr)] lg:items-center lg:gap-x-14 lg:gap-y-2 xl:grid-cols-[7rem_minmax(0,1.5fr)_minmax(0,3fr)] xl:gap-x-20 2xl:gap-x-28"
+          >
+            <FlowLinks links={model.links} anchors={anchors} pulses={pulses} paused={paused} />
+            <div className="hidden lg:col-start-2 lg:col-end-4 lg:grid lg:grid-cols-subgrid">
+              <ColumnHead title="Auto router" />
+              <ColumnHead title={model.targetTitle} rate={model.targetTotal} />
+            </div>
+            <div
+              data-flow-node="hub"
+              data-flow-side="hub"
+              title={`Traffic requested as ${model.hub.label}`}
+              className="flex items-center gap-2 rounded-xl border border-border/80 bg-muted/50 px-3 py-2 lg:h-20 lg:w-24 lg:flex-col lg:justify-center lg:gap-1 lg:px-1.5"
+            >
+              <Network className="size-4 text-link lg:size-5" aria-hidden="true" />
+              <span className="max-w-full truncate font-mono text-[10px] font-semibold leading-tight">
+                {model.hub.label}
+              </span>
+              <span className="ml-auto font-mono text-[11px] text-muted-foreground tabular-nums lg:ml-0">
+                {fmtPerMinute(model.router.rate)}
+              </span>
+            </div>
+            <div
+              data-flow-node={model.router.key}
+              data-flow-side="router"
+              title="Auto router resolves the virtual model onto a tier binding"
+              className="flex h-10 min-w-0 items-center gap-2 rounded-xl border border-border/80 bg-muted/40 px-3 lg:h-16"
+            >
+              <GitBranch
+                className={cn(
+                  "size-4 shrink-0",
+                  model.router.tone === "ok"
+                    ? "text-link"
+                    : model.router.tone === "warn"
+                      ? "text-warning"
+                      : "text-muted-foreground",
+                )}
+                aria-hidden="true"
+              />
+              <span className="min-w-0 flex-1 truncate text-xs font-semibold">
+                {model.router.label}
+              </span>
+              <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
+                {fmtPerMinute(model.router.rate)}
+              </span>
+            </div>
+            <div className="flex min-w-0 flex-col gap-2">
+              <div className="lg:hidden">
+                <ColumnHead title={model.targetTitle} rate={model.targetTotal} />
+              </div>
+              {model.targets.map((node) => (
+                <TargetRow key={node.key} node={node} />
+              ))}
+              {model.fallback && <TargetRow node={model.fallback} dashed />}
+            </div>
+          </div>
+        )}
+        {model.notes.length > 0 && (
+          <div className="mt-4 flex flex-col gap-1 border-t border-border/60 pt-3 text-[11px] leading-relaxed text-muted-foreground">
+            {model.notes.map((note) => (
+              <p key={note}>{note}</p>
+            ))}
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  )
+}
+
 /** Center the router on the full stack and each model on its own binding rows. */
 function ModelRoutingCardImpl({
   model,
@@ -333,18 +422,7 @@ function FlowCardImpl({
   icon: ReactNode
 }) {
   const body = useRef<HTMLDivElement>(null)
-  const [expandTargets, setExpandTargets] = useState(false)
-
-  useEffect(() => {
-    setExpandTargets(false)
-  }, [model.title])
-
-  const targets = expandTargets ? [...model.targets, ...model.targetsRest] : model.targets
-  const links = useMemo(
-    () => (expandTargets ? [...model.links, ...linksFrom("hub", model.targetsRest)] : model.links),
-    [model.links, model.targetsRest, expandTargets],
-  )
-  const anchors = useAnchors(body, links)
+  const anchors = useAnchors(body, model.links)
 
   return (
     <Card className="w-full overflow-hidden">
@@ -376,7 +454,7 @@ function FlowCardImpl({
             ref={body}
             className="relative grid w-full grid-cols-1 gap-x-10 gap-y-4 lg:grid-cols-[7rem_minmax(0,1fr)] lg:items-center"
           >
-            <FlowLinks links={links} anchors={anchors} pulses={pulses} paused={paused} />
+            <FlowLinks links={model.links} anchors={anchors} pulses={pulses} paused={paused} />
             <div className="order-1 flex justify-center lg:justify-start">
               <div
                 data-flow-node="hub"
@@ -396,16 +474,9 @@ function FlowCardImpl({
             </div>
             <div className="order-2 flex min-w-0 flex-col gap-2">
               <ColumnHead title={model.targetTitle} rate={model.targetTotal} />
-              {targets.map((node) => (
+              {model.targets.map((node) => (
                 <TargetRow key={node.key} node={node} />
               ))}
-              {model.targetsRest.length > 0 && (
-                <MoreToggle
-                  label={model.targetMore ?? `+${model.targetsRest.length} more`}
-                  expanded={expandTargets}
-                  onToggle={() => setExpandTargets((v) => !v)}
-                />
-              )}
               {model.fallback && <TargetRow node={model.fallback} dashed />}
             </div>
           </div>
@@ -423,4 +494,5 @@ function FlowCardImpl({
 }
 
 export const FlowCard = memo(FlowCardImpl)
+export const AutoRoutingCard = memo(AutoRoutingCardImpl)
 export const ModelRoutingCard = memo(ModelRoutingCardImpl)

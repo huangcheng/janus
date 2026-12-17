@@ -235,8 +235,6 @@ export type FlowCardModel = {
   empty: string | null
 }
 
-export const TARGET_TOP = 5
-
 const REFUSED: readonly string[] = ["no_route", "too_large", "disabled_refused"]
 const ZONES: readonly [key: string, label: string][] = [
   ["cache", "cache"],
@@ -316,25 +314,6 @@ function bindingNode(
 /** Kept for call-site compatibility; ring state no longer changes card notes. */
 export type CardSource = { ringOn: boolean }
 
-/** Active rows first (already rate-sorted), then idle; fill the default
- * top from that order so a quiet window does not bury the hot ones. */
-function takeTop(
-  nodes: FlowNode[],
-  top: number,
-  noun: string,
-): { targets: FlowNode[]; targetsRest: FlowNode[]; targetMore: string | null } {
-  const active = nodes.filter((n) => (n.rate ?? 0) > 0)
-  const idle = nodes.filter((n) => !(n.rate ?? 0))
-  const ranked = [...active, ...idle]
-  const targets = ranked.slice(0, top)
-  const targetsRest = ranked.slice(top)
-  return {
-    targets,
-    targetsRest,
-    targetMore: targetsRest.length ? `+${targetsRest.length} more ${noun}` : null,
-  }
-}
-
 /** Serving rate of one tier from the same numbers the right column shows. */
 function servingTier(
   members: { tier: Tier; bindings: FlowBinding[] }[],
@@ -349,9 +328,29 @@ function servingTier(
   return out
 }
 
-/** The auto-router card: hub → bindings. Callers are listed under Recent
- * picks when the per-pick ring is on. */
-export function routerCard(r: FlowRouter, _o: CardSource): FlowCardModel {
+/** Virtual model → Auto router box → bindings. The inbound arrow lands on
+ * the Auto router; callers stay in Recent picks when the ring is on. */
+export type AutoRouteGraph = {
+  title: string
+  description: string
+  badges: { label: string; tone: Tone | "accent" }[]
+  meter: { segments: { share: number; className: string }[]; label: string } | null
+  /** Left entry: the virtual model name clients request. */
+  hub: { label: string; sub: string | null }
+  /** Middle box that receives the inbound arrow. */
+  router: { key: "router"; label: string; rate: FlowRate; tone: Tone }
+  targetTitle: string
+  targetTotal: FlowRate
+  targets: FlowNode[]
+  targetsRest: FlowNode[]
+  targetMore: string | null
+  fallback: FlowNode | null
+  links: FlowLink[]
+  notes: string[]
+  empty: string | null
+}
+
+export function routerCard(r: FlowRouter, _o: CardSource): AutoRouteGraph {
   const ranked = r.members
     .flatMap((member) => member.bindings.map((b) => ({ b, member })))
     .sort((x, y) =>
@@ -360,10 +359,15 @@ export function routerCard(r: FlowRouter, _o: CardSource): FlowCardModel {
   const displayRates = ranked.map(({ b }) => displayBindingRate(b))
   const max = Math.max(0, ...displayRates.map((rate) => rate ?? 0))
   const allTargets = ranked.map(({ b, member }) => bindingNode(b, member, max))
-  const { targets, targetsRest, targetMore } = takeTop(allTargets, TARGET_TOP, "bindings")
+  // Active first so a quiet window does not bury the hot rows; show all.
+  const targets = [
+    ...allTargets.filter((n) => (n.rate ?? 0) > 0),
+    ...allTargets.filter((n) => !(n.rate ?? 0)),
+  ]
   const byTier = servingTier(r.members)
   const tierRates = TIERS.map((t) => byTier[t])
   const routed = total(...tierRates)
+  const targetTotal = total(...displayRates)
   const refused = total(...REFUSED.map((name) => r.refused_rates[name] ?? null))
   // Hide a quiet refused row — zeros only clutter the destinations column.
   const fallback: FlowNode | null =
@@ -397,9 +401,11 @@ export function routerCard(r: FlowRouter, _o: CardSource): FlowCardModel {
   }
   const shareOf = (rate: FlowRate) => (rate !== null && routed ? rate / routed : 0)
   const configured = TIERS.some((t) => (r.tiers[t] ?? []).length)
+  const routerTone: Tone = !r.enabled ? "muted" : r.routable ? "ok" : "warn"
+  const requested = r.model ?? "janus-auto"
   return {
     title: "Auto-router resolution",
-    description: `Where traffic for ${r.model ?? "janus-auto"} is being served.`,
+    description: `Where traffic for ${requested} is being served.`,
     badges: [
       { label: r.enabled ? "on" : "off", tone: r.enabled ? "ok" : "muted" },
       ...(r.judge_backend ? [{ label: `judge: ${r.judge_backend}`, tone: "accent" as const }] : []),
@@ -418,16 +424,18 @@ export function routerCard(r: FlowRouter, _o: CardSource): FlowCardModel {
             )} · flagship ${pct(shareOf(tierRates[2]) * 100, 100)}`,
           }
         : null,
-    hub: { label: r.model ?? "janus-auto", sub: "auto router" },
+    hub: { label: requested, sub: "requested" },
+    router: { key: "router", label: "Auto router", rate: targetTotal, tone: routerTone },
     targetTitle: "Serving",
-    targetTotal: total(...displayRates),
+    targetTotal,
     targets,
-    targetsRest,
-    targetMore,
+    targetsRest: [],
+    targetMore: null,
     fallback,
     links: [
-      ...linksFrom("hub", targets, r.model),
-      ...(fallback ? linksFrom("hub", [fallback]) : []),
+      { from: "hub", to: "router", rate: targetTotal, tone: routerTone },
+      ...linksFrom("router", targets, requested),
+      ...(fallback ? linksFrom("router", [fallback]) : []),
     ],
     notes,
     empty: configured ? null : "No tier members configured. Add models to a tier on the Router page.",
@@ -527,7 +535,10 @@ export function fleetCard(f: FlowFleet, masterName: string, _o: CardSource): Flo
       detail: facts.join(" · "),
     }
   })
-  const { targets, targetsRest, targetMore } = takeTop(allWorkers, TARGET_TOP, "workers")
+  const targets = [
+    ...allWorkers.filter((n) => (n.rate ?? 0) > 0),
+    ...allWorkers.filter((n) => !(n.rate ?? 0)),
+  ]
   const pooled = workers.length > 0
   const localReasons = Object.entries(f.local_rates)
     .filter(([, rate]) => rate)
@@ -585,8 +596,8 @@ export function fleetCard(f: FlowFleet, masterName: string, _o: CardSource): Flo
     targetTitle: "Workers",
     targetTotal: total(...workers.map((w) => w.rate)),
     targets,
-    targetsRest,
-    targetMore,
+    targetsRest: [],
+    targetMore: null,
     fallback,
     links: linksFrom("hub", fallback ? [...targets, fallback] : targets),
     notes,
