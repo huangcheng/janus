@@ -8,6 +8,7 @@ import {
   useState,
   type ReactNode,
 } from "react"
+import { Network, Waypoints } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { Badge } from "@/components/ui/badge"
 import {
@@ -21,15 +22,17 @@ import {
 import { FlowLinks, type Anchor } from "@/components/flow-links"
 import {
   fmtPerMinute,
+  linksFrom,
   type FlowCardModel,
   type FlowLink,
   type FlowNode,
+  type ModelRouteGraph,
   type Pulse,
   type Tone,
 } from "@/lib/flow-model"
 
 /**
- * One flow card: a hub on the left fans out to destinations on the right.
+ * Flow cards: hubs on the left fan out to destinations on the right.
  * Chips and rows are ordinary HTML; only the links are SVG. Callers are
  * not drawn here — they belong in Recent picks when the ring is on.
  *
@@ -60,12 +63,17 @@ function sameAnchors(current: Record<string, Anchor> | null, next: Record<string
   if (!current) return false
   const keys = Object.keys(next)
   if (Object.keys(current).length !== keys.length) return false
-  return keys.every((key) => current[key] && current[key].x === next[key].x && current[key].y === next[key].y)
+  return keys.every((key) => {
+    const a = current[key]
+    const b = next[key]
+    return a && a.left === b.left && a.right === b.right && a.y === b.y
+  })
 }
 
-/** Where each row and the hub sit, in the card body's own pixels. */
-function useAnchors(ref: { readonly current: HTMLDivElement | null }, layoutKey: string) {
+/** Re-measure when hubs or targets move, even if the card is still the same size. */
+function useAnchors(ref: { readonly current: HTMLDivElement | null }, links: FlowLink[]) {
   const [anchors, setAnchors] = useState<Record<string, Anchor> | null>(null)
+  const layoutKey = useMemo(() => JSON.stringify(links.map((l) => [l.from, l.to])), [links])
 
   const measure = useCallback(() => {
     const body = ref.current
@@ -77,18 +85,14 @@ function useAnchors(ref: { readonly current: HTMLDivElement | null }, layoutKey:
     const base = body.getBoundingClientRect()
     const round = (v: number) => Math.round(v * 2) / 2
     const next: Record<string, Anchor> = {}
-    const put = (key: string, x: number, y: number) => {
-      next[key] = { x: round(x - base.left), y: round(y - base.top) }
-    }
     body.querySelectorAll<HTMLElement>("[data-flow-node]").forEach((el) => {
       const key = el.dataset.flowNode
       if (!key) return
       const rect = el.getBoundingClientRect()
-      const mid = rect.top + rect.height / 2
-      if (key === "hub") {
-        put("hub:right", rect.right + GAP, mid)
-      } else {
-        put(key, rect.left - GAP, mid)
+      next[key] = {
+        left: round(rect.left - base.left - GAP),
+        right: round(rect.right - base.left + GAP),
+        y: round(rect.top + rect.height / 2 - base.top),
       }
     })
     setAnchors((current) => (sameAnchors(current, next) ? current : next))
@@ -134,15 +138,17 @@ function Meter({ meter }: { meter: NonNullable<FlowCardModel["meter"]> }) {
   )
 }
 
-function ColumnHead({ title, rate }: { title: string; rate: FlowNode["rate"] }) {
+function ColumnHead({ title, rate }: { title: string; rate?: FlowNode["rate"] }) {
   return (
     <div className="flex items-baseline justify-between gap-2 px-1">
       <span className="text-[11px] font-semibold tracking-wide text-muted-foreground uppercase">
         {title}
       </span>
-      <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-        {fmtPerMinute(rate)}
-      </span>
+      {rate !== undefined && (
+        <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+          {fmtPerMinute(rate)}
+        </span>
+      )}
     </div>
   )
 }
@@ -174,7 +180,7 @@ function TargetRow({ node, dashed }: { node: FlowNode; dashed?: boolean }) {
     <div
       data-flow-node={node.key}
       data-flow-side="target"
-      title={node.detail ?? undefined}
+      title={node.detail ? `${node.label} · ${node.detail}` : node.label}
       className={cn(
         "relative flex h-8 w-full items-center gap-2 overflow-hidden rounded-md border bg-card px-2.5",
         dashed ? "border-dashed border-border/60" : idle ? "border-border/50" : "border-border/70",
@@ -218,20 +224,101 @@ function TargetRow({ node, dashed }: { node: FlowNode; dashed?: boolean }) {
   )
 }
 
-function linksFor(base: FlowLink[], extraTargets: FlowNode[]): FlowLink[] {
-  if (!extraTargets.length) return base
-  return [
-    ...base,
-    ...extraTargets.map(
-      (t): FlowLink => ({
-        key: `out:${t.key}`,
-        from: "hub",
-        to: t.key,
-        rate: t.rate,
-        tone: t.tone,
-      }),
-    ),
-  ]
+function ModelBranch({ group }: { group: ModelRouteGraph["groups"][number] }) {
+  return (
+    <div
+      role="group"
+      aria-label={group.name}
+      className="grid min-w-0 grid-cols-1 gap-y-1.5 lg:col-span-2 lg:grid-cols-subgrid lg:items-center"
+    >
+      <div
+        data-flow-node={group.key}
+        data-flow-side="model"
+        title={group.enabled ? group.name : `${group.name} is off; bindings will not take traffic.`}
+        className="flex h-8 min-w-0 items-center gap-2 rounded-md border border-border/80 bg-muted/30 px-2.5"
+      >
+        <Waypoints
+          className={cn(
+            "size-3.5 shrink-0 lg:max-xl:hidden",
+            group.enabled ? "text-link" : "text-muted-foreground",
+          )}
+          aria-hidden="true"
+        />
+        <span className="min-w-0 flex-1 truncate font-mono text-xs font-medium">{group.name}</span>
+        {!group.enabled && (
+          <Badge variant="outline" className="h-4 px-1.5 text-[10px] font-normal">
+            off
+          </Badge>
+        )}
+        <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
+          {fmtPerMinute(group.rate)}
+        </span>
+      </div>
+      <div className="ml-3 flex min-w-0 flex-col gap-1.5 border-l border-border/70 pl-3 lg:ml-0 lg:border-0 lg:pl-0">
+        {group.targets.map((node) => (
+          <TargetRow key={node.key} node={node} />
+        ))}
+      </div>
+    </div>
+  )
+}
+
+/** Center the router on the full stack and each model on its own binding rows. */
+function ModelRoutingCardImpl({
+  model,
+  pulses,
+  paused,
+}: {
+  model: ModelRouteGraph
+  pulses: Pulse[]
+  paused: boolean
+}) {
+  const body = useRef<HTMLDivElement>(null)
+  const anchors = useAnchors(body, model.links)
+  const count = model.groups.length
+
+  return (
+    <Card className="w-full overflow-hidden">
+      <CardHeader className="border-b">
+        <CardTitle className="flex flex-wrap items-center gap-2">
+          Model routing
+          <Badge variant="outline" className="font-normal">
+            {count} {count === 1 ? "model" : "models"}
+          </Badge>
+        </CardTitle>
+        <CardDescription>How each model’s traffic splits across upstream bindings.</CardDescription>
+      </CardHeader>
+      <CardContent>
+        <div
+          ref={body}
+          className="relative grid grid-cols-1 gap-y-4 lg:grid-cols-[6rem_minmax(0,3fr)_minmax(0,4fr)] lg:items-center lg:gap-x-14 lg:gap-y-2 xl:grid-cols-[8rem_minmax(0,2fr)_minmax(0,3fr)] xl:gap-x-24 2xl:gap-x-32"
+        >
+          <FlowLinks links={model.links} anchors={anchors} pulses={pulses} paused={paused} />
+          <div className="hidden lg:col-start-2 lg:col-end-4 lg:grid lg:grid-cols-subgrid">
+            <ColumnHead title="Models" />
+            <ColumnHead title="Bindings" />
+          </div>
+          <div
+            data-flow-node="hub"
+            data-flow-side="hub"
+            title="Total traffic across all bound models"
+            className="flex items-center gap-2 rounded-xl border border-border/80 bg-muted/50 px-3 py-2 lg:h-20 lg:w-24 lg:flex-col lg:justify-center lg:gap-1 lg:px-1.5"
+          >
+            <Network className="size-4 text-link lg:size-5" aria-hidden="true" />
+            <span className="text-xs font-semibold">Model router</span>
+            <span className="ml-auto font-mono text-[11px] text-muted-foreground tabular-nums lg:ml-0">
+              {fmtPerMinute(model.targetTotal)}
+            </span>
+          </div>
+          <div className="grid min-w-0 grid-cols-1 gap-y-4 lg:col-span-2 lg:grid-cols-subgrid lg:gap-y-2">
+            {model.groups.map((group) => (
+              <ModelBranch key={group.key} group={group} />
+            ))}
+          </div>
+        </div>
+      </CardContent>
+    </Card>
+  )
 }
 
 function FlowCardImpl({
@@ -239,14 +326,11 @@ function FlowCardImpl({
   pulses,
   paused,
   icon,
-  headerAction,
 }: {
   model: FlowCardModel
   pulses: Pulse[]
   paused: boolean
   icon: ReactNode
-  /** Optional header control (the Model routing card's picker). */
-  headerAction?: ReactNode
 }) {
   const body = useRef<HTMLDivElement>(null)
   const [expandTargets, setExpandTargets] = useState(false)
@@ -257,14 +341,10 @@ function FlowCardImpl({
 
   const targets = expandTargets ? [...model.targets, ...model.targetsRest] : model.targets
   const links = useMemo(
-    () => linksFor(model.links, expandTargets ? model.targetsRest : []),
+    () => (expandTargets ? [...model.links, ...linksFrom("hub", model.targetsRest)] : model.links),
     [model.links, model.targetsRest, expandTargets],
   )
-  const layoutKey = useMemo(
-    () => `${targets.map((n) => n.key).join(",")}|${model.fallback?.key ?? ""}`,
-    [targets, model.fallback?.key],
-  )
-  const anchors = useAnchors(body, layoutKey)
+  const anchors = useAnchors(body, links)
 
   return (
     <Card className="w-full overflow-hidden">
@@ -282,10 +362,9 @@ function FlowCardImpl({
           ))}
         </CardTitle>
         <CardDescription>{model.description}</CardDescription>
-        {(model.meter || headerAction) && (
+        {model.meter && (
           <CardAction>
-            {headerAction}
-            {model.meter && <Meter meter={model.meter} />}
+            <Meter meter={model.meter} />
           </CardAction>
         )}
       </CardHeader>
@@ -301,6 +380,7 @@ function FlowCardImpl({
             <div className="order-1 flex justify-center lg:justify-start">
               <div
                 data-flow-node="hub"
+                data-flow-side="hub"
                 className="flex h-[4.75rem] w-[4.75rem] flex-col items-center justify-center gap-1 rounded-xl border border-border/80 bg-muted/30 px-1.5 text-center shadow-[inset_0_1px_0_0_color-mix(in_oklch,var(--foreground)_6%,transparent)]"
               >
                 <span className="text-link" aria-hidden="true">
@@ -343,3 +423,4 @@ function FlowCardImpl({
 }
 
 export const FlowCard = memo(FlowCardImpl)
+export const ModelRoutingCard = memo(ModelRoutingCardImpl)

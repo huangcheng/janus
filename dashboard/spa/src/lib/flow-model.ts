@@ -201,7 +201,18 @@ export type FlowNode = {
   detail: string | null
 }
 
-export type FlowLink = { key: string; from: string; to: string; rate: FlowRate; tone: Tone }
+export type FlowLink = {
+  from: string
+  to: string
+  rate: FlowRate
+  tone: Tone
+  /** Binding picks must name this model, not just reach the same upstream. */
+  requested?: string | null
+}
+
+export function linksFrom(from: string, targets: FlowNode[], requested?: string | null): FlowLink[] {
+  return targets.map(({ key, rate, tone }) => ({ from, to: key, rate, tone, requested }))
+}
 
 export type FlowCardModel = {
   title: string
@@ -217,7 +228,6 @@ export type FlowCardModel = {
   /** Ranked targets beyond the default top; the card can expand them. */
   targetsRest: FlowNode[]
   targetMore: string | null
-  targetKeys: string[]
   /** The dashed last row: where a request goes when no target took it. */
   fallback: FlowNode | null
   links: FlowLink[]
@@ -255,10 +265,8 @@ function bindingTone(b: FlowBinding): Tone {
 }
 
 /**
- * Rate shown for a binding. Event rates (ring on) only count janus-auto
- * resolutions, so under direct traffic they read 0 while the route is
- * busy. Prefer a positive event rate; otherwise fall back to the route's
- * 1m health attempts, which include direct calls.
+ * Match the snapshot's model totals: prefer a positive event rate, then
+ * the route's 1m health attempts, then whatever is known.
  */
 function displayBindingRate(b: FlowBinding): FlowRate {
   if (b.rate != null && b.rate > 0) return b.rate
@@ -416,58 +424,55 @@ export function routerCard(r: FlowRouter, _o: CardSource): FlowCardModel {
     targets,
     targetsRest,
     targetMore,
-    targetKeys: targets.map((t) => t.key),
     fallback,
     links: [
-      ...targets.map((t) => ({
-        key: `out:${t.key}`,
-        from: "hub",
-        to: t.key,
-        rate: t.rate,
-        tone: t.tone,
-      })),
-      ...(fallback
-        ? [{ key: "out:refused", from: "hub", to: "refused", rate: refused, tone: fallback.tone }]
-        : []),
+      ...linksFrom("hub", targets, r.model),
+      ...(fallback ? linksFrom("hub", [fallback]) : []),
     ],
     notes,
     empty: configured ? null : "No tier members configured. Add models to a tier on the Router page.",
   }
 }
 
-/** The Model routing card: hub → the picked bound model's bindings.
- * Same rows as the router card, but the model was called directly — no
- * tiers, no refused row; the picker in the header chooses the model. */
-export function modelRouteCard(m: FlowModelRoute): FlowCardModel {
-  const ranked = [...m.bindings].sort((a, b) =>
-    rateFirst({ rate: displayBindingRate(a) }, { rate: displayBindingRate(b) }),
+export type ModelRouteGraph = {
+  groups: {
+    key: string
+    name: string
+    enabled: boolean
+    rate: FlowRate
+    targets: FlowNode[]
+  }[]
+  links: FlowLink[]
+  targetTotal: FlowRate
+}
+
+/** Model router → all bound models → their bindings. Each model's rate
+ * already includes its bindings, so only the first hop counts toward the total. */
+export function modelRouteCard(models: FlowModelRoute[]): ModelRouteGraph | null {
+  if (!models.length) return null
+  const max = Math.max(
+    0,
+    ...models.flatMap((m) => m.bindings.map((b) => displayBindingRate(b) ?? 0)),
   )
-  const displayRates = ranked.map((b) => displayBindingRate(b))
-  const max = Math.max(0, ...displayRates.map((rate) => rate ?? 0))
-  const allTargets = ranked.map((b) => bindingNode(b, { name: m.name }, max))
-  const { targets, targetsRest, targetMore } = takeTop(allTargets, TARGET_TOP, "bindings")
+  const groups = [...models]
+    .sort((a, b) => rateFirst(a, b) || a.name.localeCompare(b.name))
+    .map((m) => ({
+      key: `model:${m.model_id}`,
+      name: m.name,
+      enabled: m.enabled,
+      rate: m.rate,
+      targets: m.bindings.map((b) => bindingNode(b, m, max)).sort(rateFirst),
+    }))
+  const branches: FlowLink[] = groups.map((group) => ({
+    from: "hub",
+    to: group.key,
+    rate: group.rate,
+    tone: group.enabled ? "ok" : "muted",
+  }))
   return {
-    title: "Model routing",
-    description: `Where traffic for ${m.name} is being served.`,
-    badges: [{ label: m.enabled ? "on" : "off", tone: m.enabled ? "ok" : "muted" }],
-    meter: null,
-    hub: { label: m.name, sub: "direct" },
-    targetTitle: "Bindings",
-    targetTotal: m.rate,
-    targets,
-    targetsRest,
-    targetMore,
-    targetKeys: targets.map((t) => t.key),
-    fallback: null,
-    links: targets.map((t) => ({
-      key: `out:${t.key}`,
-      from: "hub",
-      to: t.key,
-      rate: t.rate,
-      tone: t.tone,
-    })),
-    notes: m.enabled ? [] : ["Model is off; bindings will not take traffic."],
-    empty: null,
+    groups,
+    links: [...branches, ...groups.flatMap((g) => linksFrom(g.key, g.targets, g.name))],
+    targetTotal: total(...groups.map((g) => g.rate)),
   }
 }
 
@@ -582,28 +587,8 @@ export function fleetCard(f: FlowFleet, masterName: string, _o: CardSource): Flo
     targets,
     targetsRest,
     targetMore,
-    targetKeys: targets.map((t) => t.key),
     fallback,
-    links: [
-      ...targets.map((t) => ({
-        key: `out:${t.key}`,
-        from: "hub",
-        to: t.key,
-        rate: t.rate,
-        tone: t.tone,
-      })),
-      ...(fallback
-        ? [
-            {
-              key: "out:local",
-              from: "hub",
-              to: "local",
-              rate: f.local_rate,
-              tone: fallback.tone,
-            },
-          ]
-        : []),
-    ],
+    links: linksFrom("hub", fallback ? [...targets, fallback] : targets),
     notes,
     empty: null,
   }
@@ -611,7 +596,7 @@ export function fleetCard(f: FlowFleet, masterName: string, _o: CardSource): Flo
 
 // --- one pulse per recorded pick ---
 
-/** One recorded pick, drawn as a short dash travelling hub → target.
+/** One recorded pick, identified by the final target of its route.
  * A null target means that end is not on screen (not in the top rows). */
 export type Pulse = { id: string; target: string | null; tone: Tone; at: number }
 
@@ -649,25 +634,23 @@ export function freshEvents(
   return { events, capped: events.length > PULSE_CAP }
 }
 
-/** Only attempts for the virtual name are resolutions; a direct call to a
- * real model is not (the usage page's by_resolution rule). */
+/** A binding can appear on both graphs. Only pulse the link whose hub
+ * the caller requested (virtual router or direct model). */
 export function routerPulses(
-  model: FlowCardModel,
+  links: FlowLink[],
   events: FlowEvent[],
-  requested: string | null,
   spreadMs: number,
 ): Pulse[] {
-  if (requested === null || !events.length) return []
-  const toneOf = new Map(model.targets.map((t) => [t.key, t.tone]))
+  if (!events.length) return []
+  const byTarget = new Map(links.map((link) => [link.to, link]))
   const out: Pulse[] = []
   events.forEach((e, i) => {
-    if (e.requested !== requested) return
-    const key = bindingKeyOf(e.model_id, e.provider_id, e.upstream)
-    const shown = model.targetKeys.includes(key)
+    const link = byTarget.get(bindingKeyOf(e.model_id, e.provider_id, e.upstream))
+    if (!link || link.requested == null || link.requested !== e.requested) return
     out.push({
       id: `${e.boot_id}:${e.idx}`,
-      target: shown ? key : null,
-      tone: shown ? (toneOf.get(key) ?? "ok") : "ok",
+      target: link.to,
+      tone: link.tone,
       at: (i * spreadMs) / events.length,
     })
   })
@@ -679,12 +662,7 @@ export function fleetPulses(model: FlowCardModel, events: FlowEvent[], spreadMs:
   const toneOf = new Map(model.targets.map((t) => [t.key, t.tone]))
   return events.map((e, i) => {
     const nodeKey = e.node ? `node:${e.node}` : null
-    const target =
-      nodeKey && model.targetKeys.includes(nodeKey)
-        ? nodeKey
-        : model.fallback
-          ? model.fallback.key
-          : null
+    const target = nodeKey && toneOf.has(nodeKey) ? nodeKey : (model.fallback?.key ?? null)
     return {
       id: `${e.boot_id}:${e.idx}`,
       target,
