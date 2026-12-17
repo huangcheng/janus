@@ -18,7 +18,7 @@ function TabsList({ className, ...props }: React.ComponentProps<typeof TabsPrimi
     <TabsPrimitive.List
       data-slot="tabs-list"
       className={cn(
-        "inline-flex h-9 w-fit max-w-full items-center gap-1 overflow-x-auto rounded-lg border border-border/70 bg-muted/40 p-1 text-muted-foreground",
+        "inline-flex h-9 w-fit max-w-full items-center gap-1 overflow-x-auto overflow-y-hidden rounded-lg border border-border/70 bg-muted/40 p-1 text-muted-foreground",
         className,
       )}
       {...props}
