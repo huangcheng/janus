@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react"
+import { Link } from "@tanstack/react-router"
 import {
   Activity,
   ArrowDownToLine,
@@ -13,8 +14,11 @@ import {
 import { Bar, BarChart, XAxis } from "recharts"
 import { api } from "../api"
 import { EmptyState, ErrorFlash, IconAction, Layout, Loading } from "../components"
+import { ExpandableText } from "../components/expandable-text"
 import {
   ChartContainer,
+  ChartLegend,
+  ChartLegendContent,
   ChartTooltip,
   ChartTooltipContent,
   type ChartConfig,
@@ -54,9 +58,11 @@ import {
   statusClass,
   TimelineDialog,
   type SpendResponse,
+  type UsageErrorGroup,
   type UsageEvent,
   type UsageRow,
   type UsageSummary,
+  type UsageTotals,
 } from "./shared"
 import { Pagination } from "../components/pagination"
 import { fmtUtcBucketLabel, utcUsageBucketKey } from "@/lib/time-format"
@@ -64,27 +70,72 @@ import { PRICES_HINT } from "@/lib/flags"
 
 const tokensConfig = {
   prompt: { label: "Tokens in", color: "var(--color-chart-1)" },
+  uncached: { label: "Uncached in", color: "var(--color-chart-1)" },
+  cache_read: { label: "Cache read", color: "var(--color-chart-3)" },
+  cache_write: { label: "Cache write", color: "var(--color-chart-4)" },
+  cache_unreported: { label: "Cache unreported", color: "var(--color-chart-5)" },
   completion: { label: "Tokens out", color: "var(--color-chart-2)" },
 } satisfies ChartConfig
 
 const requestsConfig = {
   requests: { label: "Requests", color: "var(--color-chart-1)" },
+  ok: { label: "Succeeded", color: "var(--color-chart-1)" },
+  errors: { label: "Errors", color: "var(--color-chart-5)" },
 } satisfies ChartConfig
 
+type ChartRow = {
+  label: string
+  prompt: number
+  completion: number
+  requests: number
+  errors: number
+  ok: number
+  uncached: number
+  cache_read: number
+  cache_write: number
+  cache_unreported: number
+}
+
+/** True when the gateway reported cache on at least some rows, or left
+ * prompt tokens with a NULL cache field. Missing columns stay false. */
+function cacheAvailable(totals: UsageTotals): boolean {
+  return (
+    totals.cache_read_tokens != null ||
+    totals.cache_write_tokens != null ||
+    (totals.cache_unreported ?? 0) > 0
+  )
+}
+
+function fmtCache(n: number | null | undefined): string {
+  return n == null ? "—" : fmtNum(n)
+}
+
+function fmtHit(rate: number | null | undefined): string {
+  return rate == null ? "—" : `${(rate * 100).toFixed(1)}%`
+}
+
 /** Fill missing buckets with zeros so gaps render as 0-height bars. */
-function zeroFill(summary: UsageSummary): { label: string; prompt: number; completion: number; requests: number }[] {
+function zeroFill(summary: UsageSummary): ChartRow[] {
   const step = summary.range === "24h" ? 3600 : 86400
   const byBucket = new Map(summary.series.map((p) => [p.bucket, p]))
-  const out: { label: string; prompt: number; completion: number; requests: number }[] = []
+  const out: ChartRow[] = []
   for (let t = summary.ts_from; t < summary.ts_to; t += step) {
     const bucket = utcUsageBucketKey(t, step)
     const p = byBucket.get(bucket)
     const label = fmtUtcBucketLabel(bucket, summary.range)
+    const requests = p?.requests ?? 0
+    const errors = p?.errors ?? 0
     out.push({
       label,
       prompt: p?.prompt_tokens ?? 0,
       completion: p?.completion_tokens ?? 0,
-      requests: p?.requests ?? 0,
+      requests,
+      errors,
+      ok: Math.max(0, requests - errors),
+      uncached: p?.uncached_prompt_tokens ?? 0,
+      cache_read: p?.cache_read_tokens ?? 0,
+      cache_write: p?.cache_write_tokens ?? 0,
+      cache_unreported: p?.cache_unreported_prompt ?? 0,
     })
   }
   return out
@@ -173,6 +224,8 @@ function BreakdownCard({ title, rows }: { title: string; rows: UsageSummary["by_
                 <TableHead>Name</TableHead>
                 <TableHead className="w-20 text-right">Requests</TableHead>
                 <TableHead className="w-20 text-right">Tokens</TableHead>
+                <TableHead className="hidden w-20 text-right xl:table-cell">Cache</TableHead>
+                <TableHead className="w-20 text-right">Errors</TableHead>
                 <TableHead className="w-16">Share</TableHead>
               </TableRow>
             </TableHeader>
@@ -185,6 +238,12 @@ function BreakdownCard({ title, rows }: { title: string; rows: UsageSummary["by_
                   <TableCell className="text-right tabular-nums">{fmtNum(r.requests)}</TableCell>
                   <TableCell className="text-right tabular-nums">
                     {fmtNum(r.prompt_tokens + r.completion_tokens)}
+                  </TableCell>
+                  <TableCell className="hidden text-right tabular-nums xl:table-cell">
+                    {fmtCache(r.cache_read_tokens)}
+                  </TableCell>
+                  <TableCell className={`text-right tabular-nums ${(r.errors ?? 0) > 0 ? "text-warning" : ""}`}>
+                    {fmtNum(r.errors ?? 0)}
                   </TableCell>
                   <TableCell>
                     <div className="h-1.5 w-full rounded bg-muted" aria-hidden>
@@ -204,6 +263,148 @@ function BreakdownCard({ title, rows }: { title: string; rows: UsageSummary["by_
         )}
       </CardContent>
     </Card>
+  )
+}
+
+function TokenMixCard({ totals }: { totals: UsageTotals }) {
+  const available = cacheAvailable(totals)
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Token mix</CardTitle>
+        <CardDescription>
+          Tokens in is the normalized prompt count, including cache read and
+          write. Uncached is fresh input on rows that reported cache. An
+          unreported cache count is not a miss.
+        </CardDescription>
+      </CardHeader>
+      <CardContent>
+        {!available ? (
+          <p className="text-sm text-muted-foreground">
+            Cache token columns are missing or no request in this window
+            reported cache. Tokens in still counts every reported prompt token.
+          </p>
+        ) : (
+          <dl className="grid grid-cols-2 gap-4 sm:grid-cols-3 xl:grid-cols-5">
+            <div>
+              <dt className="text-xs text-muted-foreground">Uncached in</dt>
+              <dd className="mt-1 font-mono text-sm tabular-nums">{fmtCache(totals.uncached_prompt_tokens)}</dd>
+            </div>
+            <div>
+              <dt className="text-xs text-muted-foreground">Cache read</dt>
+              <dd className="mt-1 font-mono text-sm tabular-nums">{fmtCache(totals.cache_read_tokens)}</dd>
+            </div>
+            <div>
+              <dt className="text-xs text-muted-foreground">Cache write</dt>
+              <dd className="mt-1 font-mono text-sm tabular-nums">{fmtCache(totals.cache_write_tokens)}</dd>
+            </div>
+            <div>
+              <dt className="text-xs text-muted-foreground">Cache hit</dt>
+              <dd className="mt-1 font-mono text-sm tabular-nums">{fmtHit(totals.cache_hit_rate)}</dd>
+            </div>
+            <div>
+              <dt className="text-xs text-muted-foreground">Cache unreported</dt>
+              <dd className="mt-1 font-mono text-sm tabular-nums">
+                {fmtCache(totals.cache_unreported_prompt)}
+                {(totals.cache_unreported ?? 0) > 0 && (
+                  <span className="mt-0.5 block text-[11px] text-muted-foreground">
+                    {fmtNum(totals.cache_unreported ?? 0)} request(s)
+                  </span>
+                )}
+              </dd>
+            </div>
+          </dl>
+        )}
+      </CardContent>
+    </Card>
+  )
+}
+
+function ByErrorCard({ rows, errors }: { rows: UsageErrorGroup[]; errors: number }) {
+  return (
+    <Card className="overflow-hidden">
+      <CardHeader className="border-b">
+        <CardTitle>By error</CardTitle>
+        <CardDescription>
+          Terminal upstream failures in this window, grouped by status, provider
+          code and failover reason. Pre-pick rejects never write a usage row —
+          see{" "}
+          <Link to="/failures" className="text-link underline-offset-2 hover:underline">
+            Failures
+          </Link>
+          .
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="px-0">
+        {rows.length === 0 ? (
+          <EmptyState
+            compact
+            title={errors === 0 ? "No upstream errors in this window" : "Errors have no grouped detail"}
+            description="Widen the time range, or open Failures for reject codes that never reach usage accounting."
+          />
+        ) : (
+          <Table flush className="table-fixed">
+            <TableHeader>
+              <TableRow>
+                <TableHead className="w-16">Status</TableHead>
+                <TableHead>Error</TableHead>
+                <TableHead className="w-16 text-right">Count</TableHead>
+                <TableHead className="hidden text-right lg:table-cell lg:w-32">Last seen</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {rows.map((g, i) => (
+                <TableRow key={`${g.status}:${g.code}:${g.reason}:${i}`}>
+                  <TableCell className={`font-mono text-xs font-semibold ${statusClass(g.status)}`}>
+                    {g.status}
+                  </TableCell>
+                  <TableCell className="max-w-0">
+                    <div className="flex min-w-0 flex-wrap items-center gap-1">
+                      <span className="truncate font-mono text-xs" title={g.code ?? g.reason ?? String(g.status)}>
+                        {g.code ?? "—"}
+                      </span>
+                      {g.reason && (
+                        <Badge variant="outline" className="font-mono text-[11px] font-normal">
+                          {g.reason}
+                        </Badge>
+                      )}
+                    </div>
+                  </TableCell>
+                  <TableCell className="text-right tabular-nums">{fmtNum(g.count)}</TableCell>
+                  <TableCell className="hidden text-right tabular-nums text-muted-foreground lg:table-cell">
+                    <EventTime ts={new Date(g.last_ts * 1000).toISOString()} />
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        )}
+      </CardContent>
+    </Card>
+  )
+}
+
+function EventError({ event: e }: { event: UsageEvent }) {
+  if (e.status < 400 && !e.error_code && !e.failover_reason && !e.error_detail) return null
+  if (!e.error_code && !e.failover_reason && !e.error_detail) {
+    return e.status >= 400 ? <span className="font-mono text-[11px] text-muted-foreground">no error code</span> : null
+  }
+  return (
+    <div className="flex min-w-0 flex-col gap-1">
+      <div className="flex min-w-0 flex-wrap items-center gap-1">
+        {e.error_code && (
+          <span className="break-all font-mono text-[11px]" title={e.error_code}>
+            {e.error_code}
+          </span>
+        )}
+        {e.failover_reason && (
+          <Badge variant="outline" className="font-mono text-[11px] font-normal">
+            {e.failover_reason}
+          </Badge>
+        )}
+      </div>
+      {e.error_detail && <ExpandableText text={e.error_detail} className="w-full min-w-0" />}
+    </div>
   )
 }
 
@@ -421,10 +622,18 @@ function UsageEventListItem({
           {e.provider ?? "(deleted)"}
         </div>
       </div>
-      <dl className="grid grid-cols-3 gap-3 text-xs">
+      <dl className="grid grid-cols-2 gap-3 text-xs sm:grid-cols-4">
         <div>
           <dt className="text-muted-foreground">Tokens in</dt>
           <dd className="mt-0.5 font-mono tabular-nums">{e.prompt_tokens ?? "—"}</dd>
+        </div>
+        <div>
+          <dt className="text-muted-foreground">Cache read</dt>
+          <dd className="mt-0.5 font-mono tabular-nums">{fmtCache(e.cache_read_input_tokens)}</dd>
+        </div>
+        <div>
+          <dt className="text-muted-foreground">Cache write</dt>
+          <dd className="mt-0.5 font-mono tabular-nums">{fmtCache(e.cache_write_input_tokens)}</dd>
         </div>
         <div>
           <dt className="text-muted-foreground">Tokens out</dt>
@@ -435,6 +644,7 @@ function UsageEventListItem({
           <dd className="mt-0.5 font-mono tabular-nums">{e.latency_ms != null ? `${e.latency_ms} ms` : "—"}</dd>
         </div>
       </dl>
+      <EventError event={e} />
       <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-xs">
         <dt className="text-muted-foreground">Key</dt>
         <dd className="min-w-0 truncate font-mono" title={e.key_prefix ?? undefined}>{e.key_prefix ?? "(deleted)"}</dd>
@@ -565,6 +775,11 @@ export function Usage() {
             <StatCard
               label="Tokens in"
               value={totals.prompt_tokens}
+              subtitle={
+                totals.cache_hit_rate != null
+                  ? `${fmtHit(totals.cache_hit_rate)} cache hit`
+                  : "normalized prompt"
+              }
               icon={ArrowDownToLine}
             />
             <StatCard
@@ -575,7 +790,7 @@ export function Usage() {
             <StatCard
               label="Errors"
               value={totals.errors}
-              subtitle={`${((totals.errors / Math.max(1, totals.requests)) * 100).toFixed(1)}% of requests`}
+              subtitle={`${((totals.errors / Math.max(1, totals.requests)) * 100).toFixed(1)}% · ${fmtNum(totals.errors_4xx ?? 0)} 4xx · ${fmtNum(totals.errors_5xx ?? 0)} 5xx`}
               icon={CircleAlert}
             />
             <StatCard
@@ -601,12 +816,15 @@ export function Usage() {
             </p>
           )}
 
+          <TokenMixCard totals={totals} />
+
           <div className="grid gap-4 lg:grid-cols-2">
             <Card>
               <CardHeader>
                 <CardTitle>Tokens</CardTitle>
                 <CardDescription>
                   in {fmtNum(totals.prompt_tokens)} / out {fmtNum(totals.completion_tokens)} in window
+                  {cacheAvailable(totals) ? " · cache split on reported rows" : ""}
                 </CardDescription>
               </CardHeader>
               <CardContent>
@@ -621,7 +839,17 @@ export function Usage() {
                     <BarChart data={chartData} accessibilityLayer margin={{ top: 4, right: 0, bottom: 0, left: 0 }}>
                       <XAxis dataKey="label" tickLine={false} axisLine={false} interval="preserveStartEnd" />
                       <ChartTooltip content={<ChartTooltipContent />} />
-                      <Bar dataKey="prompt" stackId="t" fill="var(--color-prompt)" radius={[0, 0, 0, 0]} />
+                      <ChartLegend content={<ChartLegendContent />} />
+                      {cacheAvailable(totals) ? (
+                        <>
+                          <Bar dataKey="uncached" stackId="t" fill="var(--color-uncached)" />
+                          <Bar dataKey="cache_read" stackId="t" fill="var(--color-cache_read)" />
+                          <Bar dataKey="cache_write" stackId="t" fill="var(--color-cache_write)" />
+                          <Bar dataKey="cache_unreported" stackId="t" fill="var(--color-cache_unreported)" />
+                        </>
+                      ) : (
+                        <Bar dataKey="prompt" stackId="t" fill="var(--color-prompt)" />
+                      )}
                       <Bar dataKey="completion" stackId="t" fill="var(--color-completion)" radius={[3, 3, 0, 0]} />
                     </BarChart>
                   </ChartContainer>
@@ -631,7 +859,10 @@ export function Usage() {
             <Card>
               <CardHeader>
                 <CardTitle>Requests</CardTitle>
-                <CardDescription>{fmtNum(totals.requests)} in window</CardDescription>
+                <CardDescription>
+                  {fmtNum(totals.requests)} in window · {fmtNum(totals.errors)} error
+                  {totals.errors === 1 ? "" : "s"}
+                </CardDescription>
               </CardHeader>
               <CardContent>
                 {totals.requests === 0 ? (
@@ -645,7 +876,9 @@ export function Usage() {
                     <BarChart data={chartData} accessibilityLayer margin={{ top: 4, right: 0, bottom: 0, left: 0 }}>
                       <XAxis dataKey="label" tickLine={false} axisLine={false} interval="preserveStartEnd" />
                       <ChartTooltip content={<ChartTooltipContent />} />
-                      <Bar dataKey="requests" fill="var(--color-requests)" radius={[3, 3, 0, 0]} />
+                      <ChartLegend content={<ChartLegendContent />} />
+                      <Bar dataKey="ok" stackId="r" fill="var(--color-ok)" />
+                      <Bar dataKey="errors" stackId="r" fill="var(--color-errors)" radius={[3, 3, 0, 0]} />
                     </BarChart>
                   </ChartContainer>
                 )}
@@ -662,6 +895,7 @@ export function Usage() {
 
           {summary.by_resolution.length > 0 && <ResolutionCard rows={summary.by_resolution} />}
 
+          <ByErrorCard rows={summary.by_error ?? []} errors={totals.errors} />
 
           <SpendCard tsFrom={summary.ts_from} tsTo={summary.ts_to} />
 
@@ -765,8 +999,10 @@ export function Usage() {
                           <TableHead className="w-48">Model</TableHead>
                           <TableHead className="hidden 2xl:table-cell 2xl:w-40">Provider</TableHead>
                           <TableHead className="w-16">Status</TableHead>
+                          <TableHead className="hidden xl:table-cell xl:w-52">Error</TableHead>
                           <TableHead className="hidden 2xl:table-cell 2xl:w-14">Stream</TableHead>
                           <TableHead className="w-20 text-right">In</TableHead>
+                          <TableHead className="hidden xl:table-cell xl:w-20 xl:text-right">Cache</TableHead>
                           <TableHead className="w-20 text-right">Out</TableHead>
                           <TableHead className="w-24 text-right">Latency</TableHead>
                           <TableHead className="hidden 2xl:table-cell 2xl:w-40">Request ID</TableHead>
@@ -792,6 +1028,12 @@ export function Usage() {
                             </TableCell>
                             <TableCell className={`font-mono text-xs font-semibold ${statusClass(e.status)}`}>
                               {e.status}
+                              <div className="mt-1 xl:hidden">
+                                <EventError event={e} />
+                              </div>
+                            </TableCell>
+                            <TableCell className="hidden max-w-0 xl:table-cell">
+                              <EventError event={e} />
                             </TableCell>
                             <TableCell className="hidden 2xl:table-cell">
                               {e.stream === 1 ? (
@@ -807,6 +1049,13 @@ export function Usage() {
                             </TableCell>
                             <TableCell className="text-right tabular-nums">
                               {e.prompt_tokens ?? "—"}
+                            </TableCell>
+                            <TableCell className="hidden text-right tabular-nums xl:table-cell" title={
+                              e.cache_write_input_tokens != null
+                                ? `write ${fmtNum(e.cache_write_input_tokens)}`
+                                : undefined
+                            }>
+                              {fmtCache(e.cache_read_input_tokens)}
                             </TableCell>
                             <TableCell className="text-right tabular-nums">
                               {e.completion_tokens ?? "—"}

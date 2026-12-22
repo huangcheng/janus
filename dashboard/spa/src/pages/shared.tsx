@@ -134,14 +134,51 @@ export type UsageTotals = {
   prompt_tokens: number
   completion_tokens: number
   errors: number
+  errors_4xx: number
+  errors_5xx: number
   unreported: number
+  /** NULL = cache columns missing or no row reported cache (not zero). */
+  cache_read_tokens: number | null
+  cache_write_tokens: number | null
+  uncached_prompt_tokens: number | null
+  cache_reported_prompt: number | null
+  cache_unreported_prompt: number | null
+  cache_unreported: number | null
+  cache_hit_rate: number | null
   avg_latency_ms: number | null
   avg_stream_ms: number | null
   p95_latency_ms: number | null
   p95_stream_ms: number | null
 }
-export type UsagePoint = { bucket: string; requests: number; prompt_tokens: number; completion_tokens: number }
-export type UsageRow = { id: number | null; name: string | null; requests: number; prompt_tokens: number; completion_tokens: number; last_ts: number }
+export type UsagePoint = {
+  bucket: string
+  requests: number
+  errors: number
+  prompt_tokens: number
+  completion_tokens: number
+  cache_read_tokens: number | null
+  cache_write_tokens: number | null
+  uncached_prompt_tokens: number | null
+  cache_unreported_prompt: number | null
+}
+export type UsageRow = {
+  id: number | null
+  name: string | null
+  requests: number
+  prompt_tokens: number
+  completion_tokens: number
+  errors: number
+  cache_read_tokens: number | null
+  cache_write_tokens: number | null
+  last_ts: number
+}
+export type UsageErrorGroup = {
+  status: number
+  code: string | null
+  reason: string | null
+  count: number
+  last_ts: number
+}
 export type UsageEvent = {
   ts: number
   key_prefix: string | null
@@ -157,6 +194,10 @@ export type UsageEvent = {
   units: number | null
   outcome: string | null
   cache_read_input_tokens: number | null
+  cache_write_input_tokens: number | null
+  error_code: string | null
+  failover_reason: string | null
+  error_detail: string | null
   request_id: string | null
   request_ref: string | null
   trace_id: string | null
@@ -201,6 +242,7 @@ export type UsageSummary = {
   by_resolution: { requested: string; resolved: string; requests: number; prompt_tokens: number; completion_tokens: number; last_ts: number }[]
   by_provider: UsageRow[]
   by_provider_key: UsageRow[]
+  by_error: UsageErrorGroup[]
   writer: { alive: boolean; buffered: number; dropped: number } | null
 }
 

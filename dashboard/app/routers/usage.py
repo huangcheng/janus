@@ -4,7 +4,7 @@ Reads the `usage_events` rows written by gateway nodes (janus_usage).
 The gateway only writes; all rollups live here in the management plane.
 
 GET /api/usage/summary?range=24h|7d|30d — totals, series, 4 breakdowns,
-writer health (from the node health monitor).
+upstream error groups, writer health (from the node health monitor).
 GET /api/usage/events?limit=50&key_id=&model_id= — recent drill-down.
 GET /api/usage/timeline?request_ref=|trace_id= — per-attempt timeline of
 one client request (the one read that sees non-terminal rows).
@@ -98,25 +98,50 @@ _BUCKET_EXPR = {
 
 
 async def _totals(frm: int, to: int) -> dict:
+    read, write, has_read, has_write = await _cache_exprs()
+    uncached = _uncached_sql(read, write)
     row = await database.fetchrow(
         "SELECT COUNT(*) AS requests, "
         "COALESCE(SUM(ue.prompt_tokens), 0) AS pin, "
         "COALESCE(SUM(ue.completion_tokens), 0) AS pout, "
         "COALESCE(SUM(CASE WHEN ue.status >= 400 THEN 1 ELSE 0 END), 0) AS errors, "
+        "COALESCE(SUM(CASE WHEN ue.status >= 400 AND ue.status < 500 THEN 1 ELSE 0 END), 0) AS e4, "
+        "COALESCE(SUM(CASE WHEN ue.status >= 500 THEN 1 ELSE 0 END), 0) AS e5, "
         "AVG(CASE WHEN ue.stream = 0 THEN ue.latency_ms END) AS avg_ns, "
         "AVG(CASE WHEN ue.stream = 1 THEN ue.latency_ms END) AS avg_s, "
         "COALESCE(SUM(CASE WHEN ue.prompt_tokens IS NULL AND ue.completion_tokens IS NULL "
-        "AND ue.status < 400 THEN 1 ELSE 0 END), 0) AS unreported "
+        "AND ue.status < 400 THEN 1 ELSE 0 END), 0) AS unreported, "
+        f"SUM({read}) AS cache_read, "
+        f"SUM({write}) AS cache_write, "
+        f"COALESCE(SUM({uncached}), 0) AS uncached, "
+        f"COALESCE(SUM(CASE WHEN {read} IS NOT NULL THEN COALESCE(ue.prompt_tokens, 0) "
+        "ELSE 0 END), 0) AS cache_prompt, "
+        f"COALESCE(SUM(CASE WHEN {read} IS NULL THEN COALESCE(ue.prompt_tokens, 0) "
+        "ELSE 0 END), 0) AS cache_unreported_prompt, "
+        f"COALESCE(SUM(CASE WHEN {read} IS NULL AND ue.prompt_tokens IS NOT NULL "
+        "AND ue.status < 400 THEN 1 ELSE 0 END), 0) AS cache_unreported "
         f"FROM usage_events ue WHERE ue.ts >= $1 AND ue.ts < $2{await terminal_clause()}",
         frm,
         to,
     )
+    cache_read = _int_or_none(row["cache_read"]) if has_read else None
+    cache_write = _int_or_none(row["cache_write"]) if has_write else None
+    cache_prompt = int(row["cache_prompt"]) if has_read else None
     return {
         "requests": row["requests"],
         "prompt_tokens": row["pin"],
         "completion_tokens": row["pout"],
         "errors": row["errors"],
+        "errors_4xx": row["e4"],
+        "errors_5xx": row["e5"],
         "unreported": row["unreported"],
+        "cache_read_tokens": cache_read,
+        "cache_write_tokens": cache_write,
+        "uncached_prompt_tokens": int(row["uncached"]) if has_read else None,
+        "cache_reported_prompt": cache_prompt,
+        "cache_unreported_prompt": int(row["cache_unreported_prompt"]) if has_read else None,
+        "cache_unreported": int(row["cache_unreported"]) if has_read else None,
+        "cache_hit_rate": _hit_rate(cache_read, cache_prompt),
         "avg_latency_ms": _round_or_none(row["avg_ns"]),
         "avg_stream_ms": _round_or_none(row["avg_s"]),
         "p95_latency_ms": await _p95(frm, to, 0),
@@ -126,6 +151,47 @@ async def _totals(frm: int, to: int) -> dict:
 
 def _round_or_none(v) -> int | None:
     return None if v is None else round(float(v))
+
+
+def _int_or_none(v) -> int | None:
+    return None if v is None else int(v)
+
+
+def _hit_rate(cache_read: int | None, reported_prompt: int | None) -> float | None:
+    """Cache-read share of prompt tokens on rows that reported cache.
+
+    NULL cache is unreported, not a miss, so a window with no cache report
+    has no hit rate. A reported zero is a real miss and yields 0.0.
+    """
+    if cache_read is None or not reported_prompt:
+        return None
+    return round(cache_read / reported_prompt, 4)
+
+
+async def _cache_exprs() -> tuple[str, str, bool, bool]:
+    """SQL expressions for optional cache columns, plus presence flags.
+
+    Missing columns degrade to SQL NULL so older gateway DBs never 500.
+    """
+    has_read = bool(await ue_col_select("cache_read_input_tokens"))
+    has_write = bool(await ue_col_select("cache_write_input_tokens"))
+    read = "ue.cache_read_input_tokens" if has_read else "NULL"
+    write = "ue.cache_write_input_tokens" if has_write else "NULL"
+    return read, write, has_read, has_write
+
+
+def _uncached_sql(read: str, write: str) -> str:
+    """Fresh input on a cache-reported row, clamped at 0.
+
+    Prompt tokens are already normalized to include cache read and write,
+    so uncached = prompt - read - write. Unreported cache stays out of
+    this sum: those tokens are counted separately, never as a miss.
+    """
+    return (
+        f"CASE WHEN {read} IS NOT NULL THEN "
+        f"GREATEST(0, COALESCE(ue.prompt_tokens, 0) - {read} - COALESCE({write}, 0)) "
+        "ELSE 0 END"
+    )
 
 
 async def _p95(frm: int, to: int, stream_flag: int) -> int | None:
@@ -141,16 +207,33 @@ async def _p95(frm: int, to: int, stream_flag: int) -> int | None:
 
 
 async def _series(frm: int, to: int, bucket: str) -> list[dict]:
+    read, write, has_read, has_write = await _cache_exprs()
+    uncached = _uncached_sql(read, write)
     rows = await database.fetch(
         f"SELECT {_BUCKET_EXPR[bucket]} AS b, COUNT(*) AS r, "
-        "COALESCE(SUM(ue.prompt_tokens), 0) AS p, COALESCE(SUM(ue.completion_tokens), 0) AS c "
+        "COALESCE(SUM(CASE WHEN ue.status >= 400 THEN 1 ELSE 0 END), 0) AS e, "
+        "COALESCE(SUM(ue.prompt_tokens), 0) AS p, COALESCE(SUM(ue.completion_tokens), 0) AS c, "
+        f"SUM({read}) AS cr, SUM({write}) AS cw, "
+        f"COALESCE(SUM({uncached}), 0) AS u, "
+        f"COALESCE(SUM(CASE WHEN {read} IS NULL THEN COALESCE(ue.prompt_tokens, 0) "
+        "ELSE 0 END), 0) AS cu "
         f"FROM usage_events ue WHERE ue.ts >= $1 AND ue.ts < $2{await terminal_clause()} "
         "GROUP BY b ORDER BY b",
         frm,
         to,
     )
     return [
-        {"bucket": r["b"], "requests": r["r"], "prompt_tokens": r["p"], "completion_tokens": r["c"]}
+        {
+            "bucket": r["b"],
+            "requests": r["r"],
+            "errors": r["e"],
+            "prompt_tokens": r["p"],
+            "completion_tokens": r["c"],
+            "cache_read_tokens": _int_or_none(r["cr"]) if has_read else None,
+            "cache_write_tokens": _int_or_none(r["cw"]) if has_write else None,
+            "uncached_prompt_tokens": int(r["u"]) if has_read else None,
+            "cache_unreported_prompt": int(r["cu"]) if has_read else None,
+        }
         for r in rows
     ]
 
@@ -177,9 +260,12 @@ _BREAKDOWNS = {
 
 async def _breakdown(dim: str, frm: int, to: int) -> list[dict]:
     col, join, name_expr = _BREAKDOWNS[dim]
+    read, write, has_read, has_write = await _cache_exprs()
     rows = await database.fetch(
         f"SELECT {col} AS id, {name_expr} AS name, COUNT(*) AS r, "
         "COALESCE(SUM(ue.prompt_tokens), 0) AS p, COALESCE(SUM(ue.completion_tokens), 0) AS c, "
+        "COALESCE(SUM(CASE WHEN ue.status >= 400 THEN 1 ELSE 0 END), 0) AS e, "
+        f"SUM({read}) AS cr, SUM({write}) AS cw, "
         "MAX(ue.ts) AS last_ts "
         f"FROM usage_events ue {join} "
         f"WHERE ue.ts >= $1 AND ue.ts < $2{await terminal_clause()} "
@@ -195,6 +281,41 @@ async def _breakdown(dim: str, frm: int, to: int) -> list[dict]:
             "requests": r["r"],
             "prompt_tokens": r["p"],
             "completion_tokens": r["c"],
+            "errors": r["e"],
+            "cache_read_tokens": _int_or_none(r["cr"]) if has_read else None,
+            "cache_write_tokens": _int_or_none(r["cw"]) if has_write else None,
+            "last_ts": r["last_ts"],
+        }
+        for r in rows
+    ]
+
+
+_ERROR_GROUP_LIMIT = 50
+
+
+async def _by_error(frm: int, to: int) -> list[dict]:
+    """Upstream terminal failures grouped by status, code and failover reason.
+
+    Pre-pick rejects never land in usage_events; those stay on Failures.
+    Missing error_code / failover_reason columns degrade to NULL groups.
+    """
+    code = "ue.error_code" if await ue_col_select("error_code") else "NULL::text"
+    reason = "ue.failover_reason" if await ue_col_select("failover_reason") else "NULL::text"
+    rows = await database.fetch(
+        f"SELECT ue.status AS status, {code} AS code, {reason} AS reason, "
+        "COUNT(*) AS n, MAX(ue.ts) AS last_ts "
+        "FROM usage_events ue "
+        f"WHERE ue.ts >= $1 AND ue.ts < $2 AND ue.status >= 400{await terminal_clause()} "
+        f"GROUP BY 1, 2, 3 ORDER BY n DESC, last_ts DESC LIMIT {_ERROR_GROUP_LIMIT}",
+        frm,
+        to,
+    )
+    return [
+        {
+            "status": r["status"],
+            "code": r["code"],
+            "reason": r["reason"],
+            "count": r["n"],
             "last_ts": r["last_ts"],
         }
         for r in rows
@@ -275,6 +396,7 @@ async def summary(range: str = "24h", user: dict = Depends(require_auth)):
         "by_provider": await _breakdown("by_provider", frm, to),
         "by_provider_key": await _breakdown("by_provider_key", frm, to),
         "by_resolution": await _resolution_rows(frm, to),
+        "by_error": await _by_error(frm, to),
         "writer": _writer(),
     }
 
@@ -346,13 +468,19 @@ async def events(
     rid = await ue_col_select("request_id")
     rref = await ue_col_select("request_ref")
     tid = await ue_col_select("trace_id")
+    cread = await ue_col_select("cache_read_input_tokens")
+    cwrite = await ue_col_select("cache_write_input_tokens")
+    ecode = await ue_col_select("error_code")
+    freason = await ue_col_select("failover_reason")
+    edetail = await ue_col_select("error_detail")
+    extra = f"{rid}{rref}{tid}{cread}{cwrite}{ecode}{freason}{edetail}"
     # Migration-010 columns; degrade to the legacy select on a
     # not-yet-migrated gateway (rolling deploy window).
     try:
         rows = await database.fetch(
             "SELECT ue.ts, ak.prefix, m.name AS model, p.name AS provider, ue.protocol, "
             "ue.stream, ue.status, ue.prompt_tokens, ue.completion_tokens, ue.latency_ms, "
-            f"ue.modality, ue.units, ue.outcome, ue.cache_read_input_tokens{rid}{rref}{tid} "
+            f"ue.modality, ue.units, ue.outcome{extra} "
             "FROM usage_events ue "
             "LEFT JOIN api_keys ak ON ak.id = ue.agent_key_id "
             "LEFT JOIN models m ON m.id = ue.model_id "
@@ -366,7 +494,7 @@ async def events(
     except Exception:
         rows = await database.fetch(
             "SELECT ue.ts, ak.prefix, m.name AS model, p.name AS provider, ue.protocol, "
-            f"ue.stream, ue.status, ue.prompt_tokens, ue.completion_tokens, ue.latency_ms{rid}{rref}{tid} "
+            f"ue.stream, ue.status, ue.prompt_tokens, ue.completion_tokens, ue.latency_ms{extra} "
             "FROM usage_events ue "
             "LEFT JOIN api_keys ak ON ak.id = ue.agent_key_id "
             "LEFT JOIN models m ON m.id = ue.model_id "
@@ -402,7 +530,11 @@ async def events(
                 "modality": r.get("modality") or "chat",
                 "units": r.get("units"),
                 "outcome": r.get("outcome"),
-                "cache_read_input_tokens": r.get("cache_read_input_tokens"),
+                "cache_read_input_tokens": r.get("cache_read_input_tokens") if cread else None,
+                "cache_write_input_tokens": r.get("cache_write_input_tokens") if cwrite else None,
+                "error_code": r.get("error_code") if ecode else None,
+                "failover_reason": r.get("failover_reason") if freason else None,
+                "error_detail": r.get("error_detail") if edetail else None,
                 "request_id": r["request_id"] if rid else None,
                 "request_ref": r["request_ref"] if rref else None,
                 "trace_id": r["trace_id"] if tid else None,

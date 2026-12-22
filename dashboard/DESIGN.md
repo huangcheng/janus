@@ -32,6 +32,7 @@ The detailed redesign direction is recorded in `docs/superpowers/specs/2026-11-1
 - Account groups credential tasks into persistent sections, so switching sections does not discard unsaved input. Passkey removal requires explicit confirmation.
 - Tables stay document-flow with `Table flush`; long cells truncate or use `ExpandableText` for full evidence. Secondary gateway metadata uses accessible row disclosures.
 - Usage and Failures use compact event lists below desktop widths and fixed, truncated tables on larger screens. Provider errors expand inline, and summary tables move secondary metadata into compact rows on smaller screens.
+- Usage keeps Tokens in as the normalized prompt total and splits cache read, cache write, uncached input, and unreported cache. NULL cache stays unreported, never a miss. Errors show 4xx/5xx counts, an upstream By error grouping, and the provider error code on failed request rows; pre-pick rejects stay on Failures.
 - Loading, empty, error, disabled, stale, and partial-data states are intentional compositions, not blank cards.
 
 ## Layout
