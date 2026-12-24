@@ -459,4 +459,4 @@ the scrape / dashboard per-node token; do it rolling.
 
 ## License
 
-MIT
+MITNC-1.0 — see [LICENSE](LICENSE).

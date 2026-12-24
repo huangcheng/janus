@@ -179,4 +179,4 @@ A few behaviours that surprise people on the first deploy. Full detail in
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MITNC-1.0 — see [LICENSE](LICENSE).
